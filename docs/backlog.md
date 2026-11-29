@@ -17,21 +17,6 @@ status.md if it changed either.
 
 ## Ready
 
-### T38 · Food swaps in the review queue
-
-Grouping raises `food_swap` items (one food replaced by another between a dish's versions: green beans for broccoli),
-but nothing records an answer, so the review page doesn't list them (status.md, Known issues).
-
-- List `food_swap` items in the API's queue and the web page, with their dishes and versions. Answers: `alias` (two
-  names for one food: a merge), `substitute` (a `food_relations` row of kind `substitute`, both ways), or `keep`
-  (unrelated), stored so a rebuild keeps them and a kept pair isn't raised again.
-- **Touches:** `crates/mise-api/src/review.rs`, `crates/mise-ingest/src/options.rs`, `web/src/pages/ReviewPage.tsx`,
-  `docs/curation.md`.
-- **Needs:** nothing.
-- **Done when:** API tests answer a swap each way and see the relation (or the merge) and that a kept pair isn't
-  raised again; a browser journey answers one from the review page; status.md's known issue about unlisted swaps is
-  gone.
-
 ### T42 · Missing indexes and a unique dish address
 
 From the code review. One migration:
