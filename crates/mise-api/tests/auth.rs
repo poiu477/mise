@@ -647,3 +647,51 @@ async fn bad_sign_ins_sent_at_once_lock_the_account_at_five() {
         "locked even with the right password"
     );
 }
+
+#[tokio::test]
+async fn the_right_password_on_a_turned_off_account_still_counts_toward_the_lock() {
+    let app = test_app!();
+    let admin = app.setup_owner().await;
+    let bea = app
+        .json(
+            "POST",
+            "/api/v1/users",
+            &admin,
+            Some(json!({"username": "bea", "password": "bea's long password"})),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.json(
+        "PATCH",
+        &format!("/api/v1/users/{bea}"),
+        &admin,
+        Some(json!({"disabled": true})),
+    )
+    .await;
+    let login = |password: &'static str| {
+        app.send(
+            "POST",
+            "/api/v1/auth/login",
+            As::Nobody,
+            Some(json!({"username": "bea", "password": password})),
+        )
+    };
+    for _ in 0..4 {
+        assert_eq!(
+            login("wrong password").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        login("bea's long password").await.status,
+        StatusCode::FORBIDDEN,
+        "the fifth attempt, with the right password, is refused as turned off"
+    );
+    assert_eq!(
+        login("bea's long password").await.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "and it counted: the account is locked at five"
+    );
+}

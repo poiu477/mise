@@ -204,10 +204,11 @@ pub async fn login(
     let Some(queries::LoginRow { id, disabled, .. }) = row.filter(|_| ok) else {
         return Err(ApiError::BadCredentials);
     };
-    s.auth.limiter.succeeded(&key);
+    // A turned-off account's sign-in stays counted, as a failed one is.
     if disabled {
         return Err(ApiError::Forbidden("this account is turned off".into()));
     }
+    s.auth.limiter.succeeded(&key);
     let cookie = super::create_session(&s.pool, id, user_agent(&headers), &s.auth.config).await?;
     Ok((jar.add(cookie), Json(load_me(&s.pool, id).await?)))
 }
