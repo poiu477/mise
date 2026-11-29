@@ -22,7 +22,9 @@ web/ (React PWA) ──HTTP──> mise-api (axum) ──> mise-core (pure logic
 
 ## Data model
 
-Migrations in `migrations/` are the schema of record; each file starts with a comment saying what it adds.
+Migrations in `migrations/` are the schema of record; each file starts with a comment saying what it adds. Every
+foreign key column has an index that starts with it, so deleting on the referenced side and looking up by the key
+never read a whole table; `crates/mise-api/tests/schema.rs` fails for a key added without one.
 
 - **Sources and records.** A `source` (a seed bundle, the web, a file, a person) supplies `source_records`, kept
   verbatim so imports can be re-processed. Each record becomes a `variant`. A record a household imported (a web
@@ -117,7 +119,8 @@ with its web sizes made at once, so nothing of the uploaded file but the picture
 titles; chains of small changes that drift into a different dish are split; protein swaps of one dish are joined.
 Doubtful merges go to review, and recorded decisions always win. A dish keeps its id from run to run, and its slug
 follows its name: when the name changes, the old slug is retired and still finds the dish, as does the slug of a dish
-whose versions all joined another. A live dish's slug always wins over a retired one. A household's own versions
+whose versions all joined another. A live dish's slug always wins over a retired one, and no two live dishes share
+one (`dishes_slug_key`). A household's own versions
 may join a dish everyone sees, but never one only another household can see, and a shared dish is named, and opens
 on, versions everyone sees.
 
