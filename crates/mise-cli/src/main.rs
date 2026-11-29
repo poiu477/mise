@@ -254,11 +254,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::MatchFoods { reset } => {
             let started = std::time::Instant::now();
-            if reset {
-                mise_ingest::foods::reset_matching(&pool).await?;
-                tracing::info!("previous matching undone");
-            }
-            let stats = mise_ingest::foods::match_foods(&pool).await?;
+            // A reset undoes the previous run and matches again in one go, carrying households' choices over.
+            let stats = if reset {
+                mise_ingest::foods::reset_matching(&pool).await?
+            } else {
+                mise_ingest::foods::match_foods(&pool).await?
+            };
             tracing::info!(
                 ?stats,
                 elapsed_s = started.elapsed().as_secs(),

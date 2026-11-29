@@ -17,18 +17,6 @@ status.md if it changed either.
 
 ## Ready
 
-### T43 · Merging foods keeps what households chose
-
-From the code review. A food merge and `mise match-foods --reset` silently cascade-delete households' pantry staples and
-per-food weight units, and leave shopping ticks naming a food that is gone.
-
-- Move pantry staples, weight-unit choices and shopping marks to the food merged into (keeping the household's choice
-  when both had one), and keep them through a reset by moving them to the food the same name matches again.
-- **Touches:** `crates/mise-ingest/src/curate.rs`, `foods.rs`.
-- **Needs:** nothing.
-- **Done when:** tests merge a food a household has as a staple, with a weight unit and a tick, and find all three on
-  the food merged into; the same after `match-foods --reset`.
-
 ### T44 · Reading recipes: the parser's misreadings
 
 From the code review, each reproduced against `mise-core` outside the repo. Each fix comes with a property test (the
