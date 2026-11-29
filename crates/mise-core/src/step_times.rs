@@ -26,35 +26,54 @@ pub struct StepTime {
 const DIGITS: &str =
     r"\b\d+(?:\.\d+)?(?:\s?[½⅓⅔¼¾⅛⅜⅝⅞]|\s\d+\s*[⁄/∕]\s*\d+)?|\b\d+\s*[⁄/∕]\s*\d+|[½⅓⅔¼¾⅛⅜⅝⅞]";
 
-/// The numbers recipes spell out before a unit, longest first so "forty-five" isn't read as "forty".
-const WORDS: &[(&str, f64)] = &[
-    ("half an", 0.5),
-    ("half a", 0.5),
-    ("twenty-five", 25.0),
-    ("twenty five", 25.0),
-    ("forty-five", 45.0),
-    ("forty five", 45.0),
-    ("fifteen", 15.0),
-    ("twelve", 12.0),
-    ("twenty", 20.0),
-    ("thirty", 30.0),
-    ("ninety", 90.0),
-    ("forty", 40.0),
-    ("fifty", 50.0),
-    ("sixty", 60.0),
-    ("three", 3.0),
-    ("seven", 7.0),
-    ("eight", 8.0),
-    ("four", 4.0),
-    ("five", 5.0),
-    ("nine", 9.0),
-    ("one", 1.0),
-    ("two", 2.0),
-    ("six", 6.0),
-    ("ten", 10.0),
-    ("an", 1.0),
-    ("a", 1.0),
+/// One to nineteen spelled out, at their own value: `ONES[7]` is "seven".
+const ONES: [&str; 20] = [
+    "",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
 ];
+
+/// The tens spelled out, at a tenth of their value: `TENS[3]` is "thirty".
+const TENS: [&str; 10] = [
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+/// Articles that count as one, or a half: "a minute", "half an hour".
+const ARTICLES: &[(&str, f64)] = &[("half an", 0.5), ("half a", 0.5), ("an", 1.0), ("a", 1.0)];
+
+/// A number spelled out, from one to ninety-nine: "seven", "thirteen", "thirty-five", "forty five".
+fn spelled(words: &str) -> Option<f64> {
+    let mut parts = words.split([' ', '-']).filter(|w| !w.is_empty());
+    let first = parts.next()?;
+    let value = match TENS.iter().position(|t| *t == first).filter(|t| *t >= 2) {
+        Some(tens) => {
+            let ones = match parts.next() {
+                Some(one) => ONES[1..10].iter().position(|o| *o == one)? + 1,
+                None => 0,
+            };
+            tens * 10 + ones
+        }
+        None => ONES.iter().position(|o| *o == first).filter(|o| *o >= 1)?,
+    };
+    parts.next().is_none().then_some(value as f64)
+}
 
 /// Seconds, minutes and hours as steps write them. Days are left alone: nobody sets a kitchen timer for two.
 const UNIT: &str = r"seconds?|secs?|minutes?|mins?|hours?|hrs?";
@@ -66,11 +85,21 @@ const GAP: &str = r"(?:\s+(?:more|additional|extra)\s+|\s+|-)?";
 /// A time, with the lower end of a range before it when there is one: "8-10 minutes", "10 to 12 minutes",
 /// "45 minutes to 1 hour", "5 minutes".
 static TIME: LazyLock<Regex> = LazyLock::new(|| {
-    let words = WORDS
+    // Longest first, so "seventeen" isn't read as "seven" and "forty-five" isn't read as "forty".
+    let ones = ONES[1..]
+        .iter()
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("|");
+    let units = ONES[1..10].join("|");
+    let tens = TENS[2..].join("|");
+    let articles = ARTICLES
         .iter()
         .map(|(w, _)| w.replace(' ', r"\s+"))
         .collect::<Vec<_>>()
         .join("|");
+    let words = format!(r"(?:{tens})(?:(?:-|\s+)(?:{units}))?|{ones}|{articles}");
     let num = format!(r"{DIGITS}|\b(?:{words})\b");
     Regex::new(&format!(
         r"(?i)(?:(?P<a>{num})(?:{GAP}(?P<au>{UNIT})\b)?(?P<join>\s*[-–—]\s*|\s+(?:to|or)\s+))?(?P<b>{num}){GAP}(?P<bu>{UNIT})\b"
@@ -103,11 +132,11 @@ fn unit_seconds(unit: &str) -> f64 {
 fn number(written: &str) -> Option<(f64, bool)> {
     let lower = written.to_lowercase();
     let spaced = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((_, value)) = WORDS.iter().find(|(w, _)| *w == spaced) {
-        return Some((
-            *value,
-            matches!(spaced.as_str(), "a" | "an" | "half a" | "half an"),
-        ));
+    if let Some((_, value)) = ARTICLES.iter().find(|(w, _)| *w == spaced) {
+        return Some((*value, true));
+    }
+    if let Some(value) = spelled(&spaced) {
+        return Some((value, false));
     }
     let (value, used) = parse_number(&spaced)?;
     (used == spaced.len()).then_some((value, false))

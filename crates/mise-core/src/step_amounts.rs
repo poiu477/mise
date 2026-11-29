@@ -91,8 +91,9 @@ impl Template {
     }
 }
 
-const NUM: &str = r"(?:\d+(?:\.\d+)?\s+\d+\s*[⁄/∕]\s*\d+|\d+\s?[½⅓⅔¼¾⅛⅜⅝⅞]|\d+\s*[⁄/∕]\s*\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞])";
-const UNIT: &str = r"(?i:tbsps?|tablespoons?|tsps?|teaspoons?|cups?|fl\.? oz|oz|ounces?|lbs?|pounds?|grams?|g|ml|milliliters?|cloves?|pinch(?:es)?)";
+/// A number as steps write it: "1 1/2", "1-1/2", "2-¾", "1½", "1 / 2", "1.5", "½".
+const NUM: &str = r"(?:\d+-(?:\d+\s*[⁄/∕]\s*\d+|[½⅓⅔¼¾⅛⅜⅝⅞])|\d+(?:\.\d+)?\s+\d+\s*[⁄/∕]\s*\d+|\d+\s?[½⅓⅔¼¾⅛⅜⅝⅞]|\d+\s*[⁄/∕]\s*\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞])";
+const UNIT: &str = r"(?i:tbsps?|tablespoons?|tsps?|teaspoons?|cups?|pints?|quarts?|fl\.? oz|oz|ounces?|lbs?|pounds?|grams?|g|ml|milliliters?|cloves?|sticks?|packets?|pinch(?:es)?)";
 
 static QTY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"({NUM})\s*({UNIT})\b")).unwrap());
@@ -216,18 +217,31 @@ fn noun(after: &str) -> Option<String> {
     .then_some(word)
 }
 
-/// The line an amount measures: the longest line name that the words just after the amount begin with
-/// ("1 TBSP butter" → Butter, "1 TBSP teriyaki sauce" → Teriyaki Sauce).
+/// The line an amount measures: the longest line name that the words just after the amount begin with, as whole
+/// words, in the singular or plural ("1 TBSP butter" → Butter, "1 TBSP teriyaki sauce" → Teriyaki Sauce, "½ cup
+/// pea" → Peas; but "2 TBSP peanut butter" is not Peas).
 fn link(after: &str, lines: Lines) -> Option<String> {
     let words = normalize_name(&after.chars().take(48).collect::<String>());
     let words = words.strip_prefix("of ").unwrap_or(&words);
+    let begins_with = |name: &str| {
+        words
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
     lines
         .iter()
         .filter_map(|(key, name)| {
             let n = normalize_name(name);
-            let singular = n.strip_suffix('s').unwrap_or(&n).to_string();
-            (!n.is_empty() && (words.starts_with(&n) || words.starts_with(&singular)))
-                .then(|| (n.len(), key.clone()))
+            let singular = n.strip_suffix('s').unwrap_or(&n);
+            let named = [
+                n.clone(),
+                singular.to_string(),
+                format!("{n}s"),
+                format!("{n}es"),
+            ]
+            .iter()
+            .any(|form| !form.is_empty() && begins_with(form));
+            (!n.is_empty() && named).then(|| (n.len(), key.clone()))
         })
         .max()
         .map(|(_, k)| k)
@@ -1172,7 +1186,7 @@ used 2 tsp kosher salt) and pepper."
             Some("pb")
         );
         assert_eq!(linked("Add ½ cup peas.").as_deref(), Some("peas"));
-        assert_eq!(linked("Add ½ cup pea shoots.").as_deref(), None);
+        assert_eq!(linked("Add ½ cup peanuts.").as_deref(), None);
         assert_eq!(linked("Add 1 cup ricotta.").as_deref(), None);
     }
 

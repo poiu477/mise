@@ -28,6 +28,8 @@ impl Line {
                 Unit::Tbsp => "tablespoon",
                 Unit::Cup => "cup",
                 Unit::FlOz => "fluid ounce",
+                Unit::Pint => "pint",
+                Unit::Quart => "quart",
                 Unit::Ml => "milliliter",
                 Unit::L => "liter",
                 Unit::Oz => "ounce",

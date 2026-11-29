@@ -22,8 +22,12 @@ They add one more rule: a **standardized recipe is tested at specific yields** (
 **mise:** a published yield is used exactly; between published yields amounts are interpolated; outside them they
 are scaled from the nearest one, and marked "≈". A derived amount is rounded **up**, never down, into standard
 measures: one cup, spoon or pinch measure where that is at most 5% over, else the fewest that come closest ("1 tsp +
-1 pinch", "¼ cup + 1 TBSP"). Weights go up to the next ½ oz (¼ below one) and counts to the next half (quarter below
-one). Derived servings are capped at 24. The shopping list adds up exact amounts instead, with weights in the
+1 pinch", "¼ cup + 1 TBSP"). Weights go up to the next ½ oz (¼ below one), pounds included: a quarter pound reads in
+pounds ("1¼ lb"), anything else in pounds and ounces ("1 lb 2 oz"). Grams and milliliters go up to the next 5 (1 below
+20), and counts to the next half (quarter below one). "Never down" allows one thing: an amount at most 0.6% over a
+measure counts as that measure, because sources store some measures a hair over (⅔ cup as 0.67, 0.5% over), and a
+derived amount carries that error times the scale (0.67 cup tripled is 2.01 cups, which is 2 cups). So no amount is
+measured more than 0.6% under what it works out to. Derived servings are capped at 24. The shopping list adds up exact amounts instead, with weights in the
 household's chosen units (pounds and ounces, ounces, pounds, or metric, per food if wanted). It converts between
 volume, weight and counts only to add a line up, and only by a food's recorded density or size per item.
 
