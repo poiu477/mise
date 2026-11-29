@@ -1554,7 +1554,7 @@ export interface components {
              * @description The item's id, to answer it at `/api/v1/review-items/{id}/decision`.
              */
             id: string;
-            /** @description What the item asks: a food match, a food's parent, or a dish merge. */
+            /** @description What the item asks: a food match, a food's parent, a near-duplicate, a food swap, or a dish merge. */
             kind: components["schemas"]["ReviewKind"];
             /**
              * @description Why it asks, when the pipeline said: "black pepper or bell pepper (as a pantry item it is usually black

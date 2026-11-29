@@ -1,6 +1,6 @@
 // Starts mise for the browser journeys: a fresh `mise_e2e` database on the dev Postgres (or the server in
-// DATABASE_URL), the demo bundle imported and curated (plus one retired dish address and one question for the review
-// queue), then mise-server on 127.0.0.1:8095 serving web/dist.
+// DATABASE_URL), the demo bundle imported and curated (plus one retired dish address and three questions for the
+// review queue), then mise-server on 127.0.0.1:8095 serving web/dist.
 // A small site on 127.0.0.1:8096 serves the sample recipe pages (fixtures/web-pages, written for mise) for the
 // import journey; mise-server may fetch from it because IMPORT_ALLOW_PRIVATE is on here, as it never is by default.
 // Playwright runs this as its webServer and stops it when the tests end; each start drops and rebuilds the
@@ -69,6 +69,18 @@ await db.query(
           jsonb_build_object('food_id', f.id, 'name', f.name, 'recipe_uses', 1, 'all_uses', 1),
           jsonb_build_object('other_id', extra.id, 'other_name', extra.name, 'other_uses', 0), 0.83
    FROM foods f, extra WHERE f.name = 'Cheddar Cheese'`,
+);
+// A food swap, as deriving options raises one when versions of several dishes swap one food for another. The demo
+// recipes swap Monterey Jack for Cheddar in one dish only, below the two dishes it takes, so the item is made here.
+await db.query(
+  `INSERT INTO review_items (id, kind, subject, proposal, confidence)
+   SELECT gen_random_uuid(), 'food_swap',
+          jsonb_build_object('from_food', mj.id, 'from_name', mj.name, 'to_food', ch.id, 'to_name', ch.name),
+          jsonb_build_object('suggestion', 'substitute', 'dishes', 1, 'variants', 1, 'from_to', 1, 'to_from', 0,
+                             'in_dishes', jsonb_build_array(jsonb_build_object('dish_id', d.id, 'version', 'v2'))),
+          0.1
+   FROM foods mj, foods ch, dishes d
+   WHERE mj.name = 'Monterey Jack Cheese' AND ch.name = 'Cheddar Cheese' AND d.slug = 'black-bean-tacos'`,
 );
 await db.end();
 
