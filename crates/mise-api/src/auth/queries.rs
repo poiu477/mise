@@ -24,41 +24,56 @@ pub struct SignedIn {
     pub household_id: Uuid,
 }
 
-/// Starts a session for `user` lasting `days`, under the hash of its secret, after clearing the ended ones.
+/// How long a session lasts, in days: from its last use, and at most from its start.
+#[derive(Clone, Copy)]
+pub struct Lifetime {
+    /// From its last use (SESSION_DAYS).
+    pub days: i32,
+    /// At most, from its start (SESSION_MAX_DAYS).
+    pub max_days: i32,
+}
+
+/// Starts a session for `user`, under the hash of its secret, after clearing the ended ones; answers with when it
+/// ends.
 pub async fn add_session(
     db: &sqlx::PgPool,
     token_hash: &str,
     user: Uuid,
-    days: i32,
+    lifetime: Lifetime,
     user_agent: Option<&str>,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<OffsetDateTime> {
     sqlx::query!("DELETE FROM sessions WHERE expires_at < now()")
         .execute(db)
         .await?;
-    sqlx::query!(
+    sqlx::query_scalar!(
         "INSERT INTO sessions (token_hash, user_id, expires_at, user_agent)
-         VALUES ($1, $2, now() + make_interval(days => $3::int), $4)",
+         VALUES ($1, $2, now() + make_interval(days => least($3::int, $4::int)), $5)
+         RETURNING expires_at",
         token_hash,
         user,
-        days,
+        lifetime.days,
+        lifetime.max_days,
         user_agent
     )
-    .execute(db)
-    .await?;
-    Ok(())
+    .fetch_one(db)
+    .await
 }
 
 /// The account of the live session with this hash, unless the account is turned off, and when the session was
-/// last seen.
+/// last seen. A session started more than `max_days` ago is over, whatever its end says, so lowering
+/// SESSION_MAX_DAYS ends the sessions it should.
 pub async fn session(
     db: impl PgExecutor<'_>,
     token_hash: &str,
+    max_days: i32,
 ) -> sqlx::Result<Option<(SignedIn, OffsetDateTime)>> {
     Ok(sqlx::query!(
         "SELECT u.id, u.username, u.is_admin, u.household_id, s.last_seen_at
          FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled",
-        token_hash
+         WHERE s.token_hash = $1 AND s.expires_at > now()
+           AND s.created_at + make_interval(days => $2::int) > now() AND NOT u.disabled",
+        token_hash,
+        max_days
     )
     .fetch_optional(db)
     .await?
@@ -73,21 +88,25 @@ pub async fn session(
     }))
 }
 
-/// Marks the session seen now and moves its end `days` on.
+/// Marks the session seen now and moves its end to `days` from now, but no later than `max_days` from its start;
+/// answers with its new end, or none when it has gone.
 pub async fn renew_session(
     db: impl PgExecutor<'_>,
     token_hash: &str,
-    days: i32,
-) -> sqlx::Result<()> {
-    sqlx::query!(
-        "UPDATE sessions SET last_seen_at = now(), expires_at = now() + make_interval(days => $2::int)
-         WHERE token_hash = $1",
+    lifetime: Lifetime,
+) -> sqlx::Result<Option<OffsetDateTime>> {
+    sqlx::query_scalar!(
+        "UPDATE sessions SET last_seen_at = now(),
+                expires_at = least(now() + make_interval(days => $2::int),
+                                   created_at + make_interval(days => $3::int))
+         WHERE token_hash = $1
+         RETURNING expires_at",
         token_hash,
-        days
+        lifetime.days,
+        lifetime.max_days
     )
-    .execute(db)
-    .await?;
-    Ok(())
+    .fetch_optional(db)
+    .await
 }
 
 /// Ends the session with this hash.
