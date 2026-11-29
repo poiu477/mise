@@ -1054,6 +1054,22 @@ export interface components {
             /** @description The food's name. */
             name: string;
         };
+        /** @description What a food swap item asks about. */
+        FoodSwap: {
+            /** @description The dishes it was seen in, by title. */
+            dishes: components["schemas"]["SwapDish"][];
+            /** @description The food the usual version has: "Broccoli". */
+            from: string;
+            /** @description What the pipeline suggests: `alias` when the names are alike, `substitute` otherwise. */
+            suggestion: components["schemas"]["Verdict"];
+            /** @description The food some versions have in its place: "Green Beans". */
+            to: string;
+            /**
+             * Format: int64
+             * @description How many versions make the swap, in either direction.
+             */
+            variants: number;
+        };
         /** @description How one food's weight reads on the household's lists. */
         FoodWeights: {
             /**
@@ -1538,7 +1554,7 @@ export interface components {
              * @description The item's id, to answer it at `/api/v1/review-items/{id}/decision`.
              */
             id: string;
-            /** @description What the item asks: a food match, a food's parent, or a dish merge. */
+            /** @description What the item asks: a food match, a food's parent, a near-duplicate, a food swap, or a dish merge. */
             kind: components["schemas"]["ReviewKind"];
             /**
              * @description Why it asks, when the pipeline said: "black pepper or bell pepper (as a pantry item it is usually black
@@ -1554,6 +1570,7 @@ export interface components {
             recipe_uses?: number | null;
             /** @description What it asks about: the food's name, or the copied version's title. */
             subject: string;
+            swap?: components["schemas"]["FoodSwap"] | null;
             /** @description The answers this item takes. */
             verdicts: components["schemas"]["Verdict"][];
         };
@@ -1561,8 +1578,8 @@ export interface components {
          * @description What a review item asks.
          * @enum {string}
          */
-        ReviewKind: "food_match" | "food_parent" | "food_duplicate" | "dish_merge";
-        /** @description Every open item, food matches first, then food parents, then dish merges; the surest first within each. */
+        ReviewKind: "food_match" | "food_parent" | "food_duplicate" | "food_swap" | "dish_merge";
+        /** @description Every open item, by kind in the order of [`ReviewKind`] (dish merges last), the surest first within each. */
         ReviewQueue: {
             /** @description The open items. */
             items: components["schemas"]["ReviewItem"][];
@@ -1692,6 +1709,15 @@ export interface components {
              * @description The upper end of a range, in seconds (600 for "8-10 minutes"); absent for a single time.
              */
             until_seconds?: number | null;
+        };
+        /** @description A dish some of whose versions swap one food for the other. */
+        SwapDish: {
+            /** @description The dish's address. */
+            dish_slug: string;
+            /** @description The dish's title: "Sesame Noodle Bowl". */
+            title: string;
+            /** @description The version that makes the swap, as the dish page names it: "with Green Beans instead of Broccoli". */
+            version?: string | null;
         };
         /** @description An API token, as its account's list shows it; the secret itself is shown only once. */
         TokenInfo: {
@@ -1840,7 +1866,7 @@ export interface components {
          * @description An answer to a review item.
          * @enum {string}
          */
-        Verdict: "accept" | "reject" | "edit";
+        Verdict: "accept" | "reject" | "edit" | "alias" | "substitute" | "keep";
         /**
          * @description How far a recipe is seen, from least to most.
          * @enum {string}

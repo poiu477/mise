@@ -59,6 +59,10 @@ pub enum FoodCommand {
     Unbrand { name: String },
     /// A and B are different foods: review stops offering the pair as near-duplicates.
     Distinct { a: String, b: String },
+    /// FOOD and OTHER can stand in for each other: a substitute link both ways.
+    Substitute { food: String, other: String },
+    /// A and B are unrelated: review stops asking about a version that swaps one for the other.
+    Unrelated { a: String, b: String },
     /// Apply a JSON file of operations (see docs/curation.md), all or nothing.
     Apply { file: std::path::PathBuf },
     /// Write the hand edits this database holds to FILE, as operations `apply` reads (see docs/curation.md).
@@ -110,6 +114,8 @@ pub async fn run(pool: &PgPool, cmd: FoodCommand) -> Result<()> {
         FoodCommand::Brand { name } => Op::Brand { name },
         FoodCommand::Unbrand { name } => Op::Unbrand { name },
         FoodCommand::Distinct { a, b } => Op::Distinct { a, b },
+        FoodCommand::Substitute { food, other } => Op::Substitute { food, other },
+        FoodCommand::Unrelated { a, b } => Op::Unrelated { a, b },
         FoodCommand::Set { food, key, value } => {
             let value = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
             Op::Set { food, key, value }
@@ -162,6 +168,15 @@ async fn show(pool: &PgPool, name: &str) -> Result<()> {
         "  related:  {}",
         list("SELECT f.name FROM food_relations r JOIN foods f ON f.id = CASE WHEN r.from_food = $1 THEN r.to_food ELSE r.from_food END
               WHERE (r.from_food = $1 OR r.to_food = $1) AND r.kind = 'related'")
+        .await?
+    );
+    // Stored both ways, so the links from the food name each substitute once.
+    println!(
+        "  substitutes: {}",
+        list(
+            "SELECT f.name FROM food_relations r JOIN foods f ON f.id = r.to_food
+              WHERE r.from_food = $1 AND r.kind = 'substitute' ORDER BY f.name"
+        )
         .await?
     );
     if props != serde_json::json!({}) {

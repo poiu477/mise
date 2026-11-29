@@ -1,7 +1,7 @@
 //! Review queues: what the import pipeline left for a person to decide (`review_items`), answered from the web
-//! app by an admin. Four kinds are asked here: a food matched to a name that could mean more than one food, a
-//! food that may be a kind of another, two foods that may be one food written two ways, and a copied version too
-//! unlike its original to join its dish.
+//! app by an admin. Five kinds are asked here: a food matched to a name that could mean more than one food, a
+//! food that may be a kind of another, two foods that may be one food written two ways, a food some versions of
+//! several dishes swap for another, and a copied version too unlike its original to join its dish.
 //!
 //! A decision is stored exactly as the `mise` commands store it, so re-running a stage keeps it: a food decision is
 //! a curation operation (`mise_ingest::curate`), which makes the food a person's own (`origin = 'user'`), and a dish
@@ -37,6 +37,9 @@ pub enum ReviewKind {
     FoodParent,
     /// Two foods may be one food written two ways: "Kale" and "Chopped Kale".
     FoodDuplicate,
+    /// Versions of several dishes swap one food for another: green beans for broccoli. Another name for one food,
+    /// a substitute, or unrelated?
+    FoodSwap,
     /// A copied version is too unlike its original to join its dish without asking.
     DishMerge,
 }
@@ -48,6 +51,7 @@ impl ReviewKind {
             ReviewKind::FoodMatch => "food_match",
             ReviewKind::FoodParent => "food_parent",
             ReviewKind::FoodDuplicate => "food_duplicate",
+            ReviewKind::FoodSwap => "food_swap",
             ReviewKind::DishMerge => "dish_merge",
         }
     }
@@ -63,6 +67,8 @@ impl ReviewKind {
             ReviewKind::FoodParent => vec![Verdict::Accept, Verdict::Reject, Verdict::Edit],
             // Accept folds the two into one food, reject says they are different, edit files one under the other.
             ReviewKind::FoodDuplicate => vec![Verdict::Accept, Verdict::Reject, Verdict::Edit],
+            // Each item lists the one it suggests first.
+            ReviewKind::FoodSwap => vec![Verdict::Alias, Verdict::Substitute, Verdict::Keep],
             ReviewKind::DishMerge => vec![Verdict::Accept, Verdict::Reject],
         }
     }
@@ -78,6 +84,12 @@ pub enum Verdict {
     Reject,
     /// Something else is right: the food is a kind of `parent`, or the same food as `same_as`.
     Edit,
+    /// For a food swap: the two are one food under two names, so the one swapped in folds into the usual one.
+    Alias,
+    /// For a food swap: either can stand in for the other (a `substitute` link both ways).
+    Substitute,
+    /// For a food swap: they are unrelated, and the swap isn't asked about again.
+    Keep,
 }
 
 /// One dish of a doubtful merge.
@@ -102,12 +114,38 @@ pub struct DishPair {
     pub shipped_overlap: f64,
 }
 
+/// A dish some of whose versions swap one food for the other.
+#[derive(Serialize, ToSchema)]
+pub struct SwapDish {
+    /// The dish's title: "Sesame Noodle Bowl".
+    pub title: String,
+    /// The dish's address.
+    pub dish_slug: String,
+    /// The version that makes the swap, as the dish page names it: "with Green Beans instead of Broccoli".
+    pub version: Option<String>,
+}
+
+/// What a food swap item asks about.
+#[derive(Serialize, ToSchema)]
+pub struct FoodSwap {
+    /// The food the usual version has: "Broccoli".
+    pub from: String,
+    /// The food some versions have in its place: "Green Beans".
+    pub to: String,
+    /// What the pipeline suggests: `alias` when the names are alike, `substitute` otherwise.
+    pub suggestion: Verdict,
+    /// How many versions make the swap, in either direction.
+    pub variants: i64,
+    /// The dishes it was seen in, by title.
+    pub dishes: Vec<SwapDish>,
+}
+
 /// One open item in the queue.
 #[derive(Serialize, ToSchema)]
 pub struct ReviewItem {
     /// The item's id, to answer it at `/api/v1/review-items/{id}/decision`.
     pub id: Uuid,
-    /// What the item asks: a food match, a food's parent, or a dish merge.
+    /// What the item asks: a food match, a food's parent, a near-duplicate, a food swap, or a dish merge.
     pub kind: ReviewKind,
     /// What it asks about: the food's name, or the copied version's title.
     pub subject: String,
@@ -122,6 +160,8 @@ pub struct ReviewItem {
     pub recipe_uses: Option<i64>,
     /// For a dish merge: the two dishes.
     pub dishes: Option<DishPair>,
+    /// For a food swap: the two foods and the dishes that swap them.
+    pub swap: Option<FoodSwap>,
     /// The answers this item takes.
     pub verdicts: Vec<Verdict>,
     /// When the import pipeline raised it.
@@ -129,7 +169,7 @@ pub struct ReviewItem {
     pub created_at: OffsetDateTime,
 }
 
-/// Every open item, food matches first, then food parents, then dish merges; the surest first within each.
+/// Every open item, by kind in the order of [`ReviewKind`] (dish merges last), the surest first within each.
 #[derive(Serialize, ToSchema)]
 pub struct ReviewQueue {
     /// The open items.
@@ -171,6 +211,8 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
         .flat_map(|r| {
             [
                 id(&r.subject, "food_id"),
+                id(&r.subject, "from_food"),
+                id(&r.subject, "to_food"),
                 id(&r.proposal, "parent_id"),
                 id(&r.proposal, "other_id"),
             ]
@@ -184,6 +226,16 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
             .into_iter()
             .map(|f| (f.id, f.name))
             .collect();
+    // A swap's dishes, each with the version that makes it: [{"dish_id", "version": "v2"}].
+    let swap_dishes = |proposal: &Value| -> Vec<(Uuid, String)> {
+        proposal
+            .get("in_dishes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some((id(d, "dish_id")?, text(d, "version")?)))
+            .collect()
+    };
     let dish_ids: Vec<Uuid> = rows
         .iter()
         .flat_map(|r| {
@@ -191,16 +243,36 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
                 id(&r.subject, "dish_id"),
                 id(&r.proposal, "merge_into_dish"),
             ]
-        })
-        .flatten()
-        .collect();
-    let dishes: HashMap<Uuid, String> =
-        sqlx::query!("SELECT id, slug FROM dishes WHERE id = ANY($1)", &dish_ids)
-            .fetch_all(&s.pool)
-            .await?
             .into_iter()
-            .map(|d| (d.id, d.slug))
-            .collect();
+            .flatten()
+            .chain(swap_dishes(&r.proposal).into_iter().map(|(d, _)| d))
+        })
+        .collect();
+    // Each dish's address and title, and its versions' names as the dish page shows them.
+    let mut dishes: HashMap<Uuid, (String, String)> = HashMap::new();
+    for d in sqlx::query!(
+        "SELECT id, slug, title FROM dishes WHERE id = ANY($1)",
+        &dish_ids
+    )
+    .fetch_all(&s.pool)
+    .await?
+    {
+        dishes.insert(d.id, (d.slug, d.title));
+    }
+    let mut versions: HashMap<(Uuid, String), String> = HashMap::new();
+    for o in sqlx::query!(
+        "SELECT dish_id, choices FROM dish_options WHERE key = 'version' AND dish_id = ANY($1)",
+        &dish_ids
+    )
+    .fetch_all(&s.pool)
+    .await?
+    {
+        for c in o.choices.as_array().into_iter().flatten() {
+            if let (Some(value), Some(label)) = (text(c, "value"), text(c, "label")) {
+                versions.insert((o.dish_id, value), label);
+            }
+        }
+    }
     let food_name = |v: &Value, id_key: &str, name_key: &str| {
         id(v, id_key)
             .and_then(|f| foods.get(&f).cloned())
@@ -214,6 +286,7 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
         let Some(kind) = ReviewKind::from_str(&row.kind) else {
             continue;
         };
+        let mut swap = None;
         let (name, sentence, note, recipe_uses, pair) = match kind {
             ReviewKind::FoodDuplicate => {
                 let name = food_name(subject, "food_id", "name");
@@ -232,6 +305,52 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
                     None,
                 )
             }
+            ReviewKind::FoodSwap => {
+                let from = food_name(subject, "from_food", "from_name");
+                let to = food_name(subject, "to_food", "to_name");
+                let suggestion = match text(proposal, "suggestion").as_deref() {
+                    Some("alias") => Verdict::Alias,
+                    _ => Verdict::Substitute,
+                };
+                let sentence = if suggestion == Verdict::Alias {
+                    format!("{to} is another name for {from}")
+                } else {
+                    format!("{to} can stand in for {from}")
+                };
+                let mut in_dishes: Vec<SwapDish> = swap_dishes(proposal)
+                    .into_iter()
+                    .filter_map(|(dish, version)| {
+                        let (slug, title) = dishes.get(&dish)?.clone();
+                        Some(SwapDish {
+                            title,
+                            dish_slug: slug,
+                            version: versions.get(&(dish, version)).cloned(),
+                        })
+                    })
+                    .collect();
+                in_dishes.sort_by(|a, b| a.title.cmp(&b.title).then(a.dish_slug.cmp(&b.dish_slug)));
+                let variants = proposal
+                    .get("variants")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let count = |n: i64, one: &str, many: &str| match n {
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {many}"),
+                };
+                let note = format!(
+                    "Swapped in {} of {}",
+                    count(variants, "version", "versions"),
+                    count(in_dishes.len() as i64, "dish", "dishes")
+                );
+                swap = Some(FoodSwap {
+                    from: from.clone(),
+                    to: to.clone(),
+                    suggestion,
+                    variants,
+                    dishes: in_dishes,
+                });
+                (format!("{to} for {from}"), sentence, Some(note), None, None)
+            }
             ReviewKind::FoodMatch | ReviewKind::FoodParent => {
                 let name = food_name(subject, "food_id", "name");
                 let sentence = if kind == ReviewKind::FoodParent {
@@ -246,7 +365,9 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
             ReviewKind::DishMerge => {
                 let title = text(subject, "title").unwrap_or_default();
                 let original = text(proposal, "copied_from_title").unwrap_or_default();
-                let slug = |v: &Value, key: &str| id(v, key).and_then(|d| dishes.get(&d).cloned());
+                let slug = |v: &Value, key: &str| {
+                    id(v, key).and_then(|d| dishes.get(&d).map(|d| d.0.clone()))
+                };
                 let number = |key: &str| proposal.get(key).and_then(Value::as_f64).unwrap_or(0.0);
                 let pair = DishPair {
                     version: DishRef {
@@ -264,6 +385,11 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
                 (title, sentence, None, None, Some(pair))
             }
         };
+        // The answer the pipeline suggests comes first.
+        let mut verdicts = kind.verdicts();
+        if let Some(s) = &swap {
+            verdicts.sort_by_key(|v| *v != s.suggestion);
+        }
         items.push(ReviewItem {
             id: row.id,
             kind,
@@ -273,17 +399,19 @@ async fn load(s: &AppState, kinds: &[ReviewKind]) -> ApiResult<ReviewQueue> {
             confidence: row.confidence,
             recipe_uses,
             dishes: pair,
-            verdicts: kind.verdicts(),
+            swap,
+            verdicts,
             created_at: row.created_at,
         });
     }
     Ok(ReviewQueue { items })
 }
 
-const EVERY_KIND: [ReviewKind; 4] = [
+const EVERY_KIND: [ReviewKind; 5] = [
     ReviewKind::FoodMatch,
     ReviewKind::FoodParent,
     ReviewKind::FoodDuplicate,
+    ReviewKind::FoodSwap,
     ReviewKind::DishMerge,
 ];
 
@@ -352,13 +480,28 @@ async fn record_of(tx: &mut Transaction<'_, Postgres>, variant: Uuid) -> ApiResu
 
 /// The food a stored item names, by its slug (unique, unlike names), or refused when it is gone.
 async fn food_slug(tx: &mut Transaction<'_, Postgres>, v: &Value, key: &str) -> ApiResult<String> {
-    let found: Option<String> =
-        sqlx::query_scalar!("SELECT slug FROM foods WHERE id = $1", id(v, key))
-            .fetch_optional(&mut **tx)
-            .await?;
-    found.ok_or_else(|| {
+    Ok(food_now(tx, v, key).await?.0)
+}
+
+/// The food a stored item names, as its slug and its name now, or refused when it is gone.
+async fn food_now(
+    tx: &mut Transaction<'_, Postgres>,
+    v: &Value,
+    key: &str,
+) -> ApiResult<(String, String)> {
+    let found = sqlx::query!("SELECT slug, name FROM foods WHERE id = $1", id(v, key))
+        .fetch_optional(&mut **tx)
+        .await?;
+    found.map(|f| (f.slug, f.name)).ok_or_else(|| {
         ApiError::BadRequest("a food this item names is gone; run match-foods again".into())
     })
+}
+
+/// An answer the item's kind doesn't take, past the check against its `verdicts` that refuses it first.
+fn not_asked() -> ApiError {
+    ApiError::Internal(anyhow::anyhow!(
+        "an answer passed the check against its item's verdicts but has no meaning for the item"
+    ))
 }
 
 /// A curation operation applied inside the transaction; one refused as asked (a name that matches no food, a
@@ -413,14 +556,50 @@ pub async fn decide(
     }
     if !kind.verdicts().contains(&d.decision) {
         return Err(ApiError::BadRequest(match kind {
-            ReviewKind::FoodMatch => {
+            ReviewKind::FoodMatch if d.decision == Verdict::Reject => {
                 "to say it's another food, edit it and name the food it's the same as".into()
             }
-            _ => "a dish merge is accepted or rejected".into(),
+            ReviewKind::FoodMatch => "a food match is accepted or edited".into(),
+            ReviewKind::FoodSwap => "a food swap is answered alias, substitute or keep".into(),
+            ReviewKind::DishMerge => "a dish merge is accepted or rejected".into(),
+            ReviewKind::FoodParent | ReviewKind::FoodDuplicate => {
+                "this item is answered accept, reject or edit".into()
+            }
         }));
     }
 
+    // Whether the answer is the one the pipeline suggested, for the item's status.
+    let mut as_suggested = true;
     let done = match kind {
+        ReviewKind::FoodSwap => {
+            let (from, from_name) = food_now(&mut tx, &subject, "from_food").await?;
+            let (to, to_name) = food_now(&mut tx, &subject, "to_food").await?;
+            as_suggested = text(&proposal, "suggestion").as_deref()
+                == Some(if d.decision == Verdict::Alias {
+                    "alias"
+                } else {
+                    "substitute"
+                });
+            let op = match d.decision {
+                // The food swapped in folds into the one the usual version has.
+                Verdict::Alias => Op::Merge {
+                    from: to,
+                    into: from,
+                },
+                Verdict::Substitute => Op::Substitute {
+                    food: from_name,
+                    other: to_name,
+                },
+                // Kept by name, so a rebuilt database doesn't ask again.
+                Verdict::Keep => Op::Unrelated {
+                    a: from_name,
+                    b: to_name,
+                },
+                Verdict::Accept | Verdict::Reject | Verdict::Edit => return Err(not_asked()),
+            };
+            curate_in(&mut tx, &op).await?;
+            json!({ "operation": op })
+        }
         ReviewKind::FoodDuplicate => {
             let food = food_slug(&mut tx, &subject, "food_id").await?;
             let other = food_slug(&mut tx, &proposal, "other_id").await?;
@@ -442,6 +621,9 @@ pub async fn decide(
                     food: other,
                     parent: food,
                 },
+                (Verdict::Alias | Verdict::Substitute | Verdict::Keep, _) => {
+                    return Err(not_asked());
+                }
             };
             curate_in(&mut tx, &op).await?;
             json!({ "operation": op })
@@ -460,6 +642,9 @@ pub async fn decide(
                     return Err(ApiError::BadRequest(
                         "name either the food it's a kind of, or the food it's the same as".into(),
                     ));
+                }
+                (Verdict::Alias | Verdict::Substitute | Verdict::Keep, _, _) => {
+                    return Err(not_asked());
                 }
             };
             curate_in(&mut tx, &op).await?;
@@ -504,8 +689,10 @@ pub async fn decide(
 
     let status = match d.decision {
         Verdict::Accept => "accepted",
-        Verdict::Reject => "rejected",
+        Verdict::Reject | Verdict::Keep => "rejected",
         Verdict::Edit => "edited",
+        Verdict::Alias | Verdict::Substitute if as_suggested => "accepted",
+        Verdict::Alias | Verdict::Substitute => "edited",
     };
     let mut decision = done;
     decision["by"] = json!(me.username);

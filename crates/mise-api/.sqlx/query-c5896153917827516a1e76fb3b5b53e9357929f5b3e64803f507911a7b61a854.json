@@ -1,27 +1,27 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, slug FROM dishes WHERE id = ANY($1)",
+  "query": "SELECT dish_id, choices FROM dish_options WHERE key = 'version' AND dish_id = ANY($1)",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "dish_id",
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "dishes",
-            "name": "id"
+            "table": "dish_options",
+            "name": "dish_id"
           }
         }
       },
       {
         "ordinal": 1,
-        "name": "slug",
-        "type_info": "Text",
+        "name": "choices",
+        "type_info": "Jsonb",
         "origin": {
           "Table": {
-            "table": "dishes",
-            "name": "slug"
+            "table": "dish_options",
+            "name": "choices"
           }
         }
       }
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "3e6b8e145c393f8e2d13c8cf0e16b150d9ba4dafa1a60b421d8b25e62c69f73e"
+  "hash": "c5896153917827516a1e76fb3b5b53e9357929f5b3e64803f507911a7b61a854"
 }

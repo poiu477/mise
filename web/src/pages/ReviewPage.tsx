@@ -32,6 +32,12 @@ const KINDS: { kind: ReviewKind; title: string; about: string }[] = [
       "Two foods whose names look like one food written twice. Merging folds the second into the first; or keep two foods, or file one under the other.",
   },
   {
+    kind: "food_swap",
+    title: "Food swaps",
+    about:
+      "Foods some versions of a dish have in place of another. Another name folds the second food into the first; a substitute lets either stand in for the other; unrelated stops asking.",
+  },
+  {
     kind: "dish_merge",
     title: "Dish merges",
     about:
@@ -43,6 +49,13 @@ const KINDS: { kind: ReviewKind; title: string; about: string }[] = [
 const REJECTS: Partial<Record<ReviewKind, string>> = {
   dish_merge: "Keep apart",
   food_duplicate: "Two foods",
+};
+
+/** A food swap's answers, in the person's words. The item lists the one it suggests first. */
+const SWAP_ANSWERS: Record<"alias" | "substitute" | "keep", string> = {
+  alias: "Another name",
+  substitute: "Substitute",
+  keep: "Unrelated",
 };
 
 /** The review queue: what importing recipes left for an admin to decide. Each answer is kept the way the `mise`
@@ -145,12 +158,39 @@ function Item({ item, queryKey }: { item: ReviewItem; queryKey: unknown[] }) {
           {percent(item.dishes.shipped_overlap)} shared.
         </p>
       )}
+      {item.swap && (
+        <ul
+          className="swap-dishes"
+          aria-label={`Dishes that swap ${item.swap.to} for ${item.swap.from}`}
+        >
+          {item.swap.dishes.map((d) => (
+            <li key={d.dish_slug}>
+              <Link to={`/dishes/${d.dish_slug}`}>{d.title}</Link>
+              {d.version && <span className="sub">, {d.version}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
       {item.recipe_uses != null && (
         <p className="meta">
           In {item.recipe_uses} recipe {item.recipe_uses === 1 ? "line" : "lines"}
         </p>
       )}
       <div className="review-actions">
+        {item.verdicts.map(
+          (v, i) =>
+            (v === "alias" || v === "substitute" || v === "keep") && (
+              <button
+                key={v}
+                type="button"
+                className={i === 0 ? "primary" : undefined}
+                disabled={busy}
+                onClick={() => send({ decision: v })}
+              >
+                {SWAP_ANSWERS[v]}
+              </button>
+            ),
+        )}
         {item.verdicts.includes("accept") && (
           <button
             type="button"

@@ -55,8 +55,9 @@ Migrations in `migrations/` are the schema of record; each file starts with a co
   and foods. A photo has no owner of its own: it is the versions' that use it, and a food's picture is everyone's
   (taken only from versions no household owns).
 - **Review.** `review_items` queue doubtful merges, unmatched names and conflicting evidence for a person. An admin
-  answers food matches, food parents and dish merges on the web app's review page (`mise-api`'s `review` module),
-  which applies the same curation operation or dish decision as the `mise` command would.
+  answers food matches, food parents, near-duplicate foods, food swaps and dish merges on the web app's review page
+  (`mise-api`'s `review` module), which applies the same curation operation or dish decision as the `mise` command
+  would.
 - **Accounts.** `households` (the sharing boundary, with the `default_visibility` of what each writes and forks;
   `household_partners` are the households each shares with), `users`, `user_identities` (OIDC), `sessions`,
   `api_tokens`, `kitchen_tokens` (a kitchen device's one-time link, then its cookie).
@@ -74,7 +75,9 @@ A seed bundle (see [seed-bundle.md](seed-bundle.md)) is built offline from a pri
 Matching's rules for relating names (plurals, brands, narrowing words) are in `mise_core::food_names`; the brands
 themselves are data, the `brands` table, which curation edits and each matching run reads. Matching can't tell
 that two names it doesn't know are one food, so afterwards it pairs the foods it made whose names look like one
-food written twice and asks a person (`food_duplicate` review items, [curation.md](curation.md)).
+food written twice and asks a person (`food_duplicate` review items, [curation.md](curation.md)). Deriving options
+asks about a food that versions of several dishes swap for another (`food_swap` items): another name, a substitute,
+or unrelated.
 
 Web pages and other apps' export files come in through the same stages. `schema_org::read_page`, `read_json`
 and `read_value` turn schema.org Recipe data (JSON-LD, or microdata when a page has none) into records shaped like a

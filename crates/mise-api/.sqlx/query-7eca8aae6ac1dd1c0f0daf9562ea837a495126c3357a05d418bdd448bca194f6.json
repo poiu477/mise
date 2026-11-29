@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT slug FROM foods WHERE id = $1",
+  "query": "SELECT slug, name FROM foods WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -13,6 +13,17 @@
             "name": "slug"
           }
         }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "foods",
+            "name": "name"
+          }
+        }
       }
     ],
     "parameters": {
@@ -21,8 +32,9 @@
       ]
     },
     "nullable": [
+      false,
       false
     ]
   },
-  "hash": "e694e2e454da4aae074ab27029f616c6f3e695abea6858407ed035f05c0c0517"
+  "hash": "7eca8aae6ac1dd1c0f0daf9562ea837a495126c3357a05d418bdd448bca194f6"
 }

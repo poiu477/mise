@@ -1325,6 +1325,15 @@ code {
   margin: 4px 0;
   overflow-wrap: anywhere;
 }
+/* A food swap's dishes, each with the version that makes the swap. */
+.swap-dishes {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+.swap-dishes li {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
 .review-actions {
   display: flex;
   flex-wrap: wrap;

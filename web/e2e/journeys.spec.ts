@@ -395,9 +395,10 @@ test("every demo recipe's card prints on one page", async () => {
 
 test("an admin accepts a food match from the review queue", async () => {
   // serve.mjs asks whether "Black Pepper" is right as matched, as matching asks of a name that could mean two
-  // foods, and whether "Cheddar Cheese" and "Shredded Cheddar Cheese" are one food.
+  // foods, whether "Cheddar Cheese" and "Shredded Cheddar Cheese" are one food, and what a version that has
+  // Cheddar in place of Monterey Jack says about the two.
   await page.goto("/account");
-  await expect(page.getByText("2 waiting.")).toBeVisible();
+  await expect(page.getByText("3 waiting.")).toBeVisible();
   await page.getByRole("link", { name: "Review queue" }).click();
   await expect(page).toHaveURL(/\/review$/);
   const item = page
@@ -431,6 +432,19 @@ test("an admin accepts a food match from the review queue", async () => {
     .filter({ has: page.getByRole("heading", { name: "Cheddar Cheese", exact: true }) });
   await expect(pair).toContainText("Cheddar Cheese and Shredded Cheddar Cheese are one food.");
   await pair.getByRole("button", { name: "One food" }).click();
+  await expect(pair).toBeHidden();
+
+  // The food swap, listed with the dish whose version makes it: either cheese can stand in for the other.
+  const swap = page.getByRole("listitem").filter({
+    has: page.getByRole("heading", { name: "Cheddar Cheese for Monterey Jack Cheese" }),
+  });
+  await expect(swap).toContainText("Cheddar Cheese can stand in for Monterey Jack Cheese.");
+  await expect(swap.getByRole("link", { name: "Black Bean Tacos" })).toHaveAttribute(
+    "href",
+    "/dishes/black-bean-tacos",
+  );
+  await expect(swap).toContainText("with Cheddar Cheese instead of Monterey Jack Cheese");
+  await swap.getByRole("button", { name: "Substitute" }).click();
 
   await expect(page.getByText("Nothing to review.")).toBeVisible();
   const queue = await (await page.request.get("/api/v1/review-items")).json();

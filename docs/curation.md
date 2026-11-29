@@ -18,6 +18,8 @@ rebuilt database can be brought back to the same state.
 | `brand` | `name` | A brand matching strips from ingredient names: `{"op": "brand", "name": "Old Bay"}` |
 | `unbrand` | `name` | No longer a brand; matching leaves the word in names |
 | `distinct` | `a`, `b` | Two look-alike names are different foods; review stops offering the pair |
+| `substitute` | `food`, `other` | Either food can stand in for the other: a `substitute` link both ways |
+| `unrelated` | `a`, `b` | Two foods a version swaps for each other are unrelated; review stops asking about the swap |
 
 Foods are found by name, any alias, or slug; plurals and brand marks don't matter.
 
@@ -44,6 +46,28 @@ A pair is answered three ways, from the review page or by hand:
 - **A kind of** (`set_parent`): one goes under the other.
 
 Matching reports foods per 100 ingredient lines, so a jump in how many names the sources use shows up here.
+
+### Food swaps
+
+Deriving options compares each dish's versions with its usual one ("Standard"). Where a version has one food in
+place of another, and the same swap shows up in at least two dishes, it becomes a `food_swap` question in the review
+queue: "Green Beans for Broccoli", with each dish and the version that makes the swap. The foods are compared as
+their most generic kind, so "Roma Tomato" for "Tomato" is no swap. The item suggests an answer: another name when one
+name holds the other or the two read much alike, a substitute otherwise.
+
+A swap is answered three ways, from the review page or by hand:
+
+- **Another name** (`merge`): one food under two names. The food swapped in folds into the usual one, so the
+  versions are the same and the swap is gone.
+- **Substitute** (`substitute`): either can stand in for the other, stored as a `substitute` link both ways. Both
+  foods become yours, so `mise match-foods --reset` keeps them and the link. Also
+  `mise food substitute Broccoli "Green Beans"`.
+- **Unrelated** (`unrelated`): neither. Kept by name in `unrelated_foods` (migration `0024_unrelated_foods.sql`),
+  as `distinct` keeps its pairs, since a reset makes the foods afresh with new ids. Also
+  `mise food unrelated Broccoli Carrots`.
+
+A pair once answered isn't asked again, and a later answer replaces an earlier one: `substitute` takes back
+`unrelated`, and the other way round.
 
 ### Brands
 
@@ -89,10 +113,10 @@ A density alone never turns "2 cloves" into spoons: only an item size does. Both
 ## Writing curation back out
 
 `mise food export <file>` writes the hand edits a database holds as a curation file: the brands added (`brand`) and
-shipped ones taken away (`unbrand`), the look-alike pairs told apart (`distinct`), every food that is yours
-(`add`), names given by hand (`merge` when recipes use
-the name, `alias` otherwise), where each of your foods sits (`set_parent` or `unparent`, parents first), properties
-and measures. Applied to a database rebuilt from the same recipes, it brings the food model back; applied to the one
+shipped ones taken away (`unbrand`), the look-alike pairs told apart (`distinct`), the swapped pairs said to be
+unrelated (`unrelated`), every food that is yours (`add`), names given by hand (`merge` when recipes use
+the name, `alias` otherwise), where each of your foods sits (`set_parent` or `unparent`, parents first), the
+substitutes (`substitute`), properties and measures. Applied to a database rebuilt from the same recipes, it brings the food model back; applied to the one
 it came from, it changes nothing. Two edits leave nothing to read back, so keep them in a hand-written file:
 `unrelate`, and `unparent` on a food from a bundle's knowledge.
 
@@ -107,6 +131,8 @@ Review queue), each stored the way the commands here store it, so re-running a s
 | --- | --- | --- | --- |
 | Food match: a name that could mean two foods ("pepper") | `keep` | | `merge` into the food it is, or `set_parent` |
 | Food parent: "Garden Tomato" a kind of "Tomato"? | `set_parent` | `keep` | `set_parent` to another food, or `merge` |
+| Near-duplicate: "Kale" and "Chopped Kale" one food? | `merge` | `distinct` | `set_parent` |
+| Food swap: "Green Beans for Broccoli" | `merge` (another name), `substitute`, or `unrelated` | | |
 | Dish merge: a copy unlike its original | a `merge` decision | a `keep_apart` decision | |
 
 A dish decision shows once dishes are grouped again (`mise group-dishes`, then `mise derive-options`). Export after
