@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import {
   api,
   errorText,
+  unreachable,
   type KitchenToken,
   type Me,
   type TokenInfo,
@@ -71,10 +72,7 @@ function ShoppingUnits() {
     setError("");
     const { data, error: failed } = await api
       .PUT("/api/v1/shopping/settings", { body: { weight_unit: next } })
-      .catch(() => ({
-        data: undefined,
-        error: { error: "can't reach the server, so that wasn't saved" },
-      }));
+      .catch(unreachable());
     if (data) queryClient.setQueryData(key, data);
     else {
       setError(errorText(failed));
@@ -123,15 +121,7 @@ function Sharing() {
     change: () => Promise<{ data?: unknown; error?: unknown; response?: Response }>,
   ) => {
     setError("");
-    const {
-      data,
-      error: failed,
-      response,
-    } = await change().catch(() => ({
-      data: undefined,
-      error: { error: "can't reach the server, so that wasn't saved" },
-      response: undefined,
-    }));
+    const { data, error: failed, response } = await change().catch(unreachable());
     if (data) queryClient.setQueryData(key, data);
     else if (response?.status !== 204) setError(errorText(failed));
     if (!data) await queryClient.invalidateQueries({ queryKey: key });
@@ -212,9 +202,11 @@ function PasswordForm({ me }: { me: Me }) {
     e.preventDefault();
     if (form.next !== form.confirm)
       return setMsg({ ok: false, text: "The new passwords don't match." });
-    const { error } = await api.POST("/api/v1/me/password", {
-      body: { current: me.has_password ? form.current : undefined, new: form.next },
-    });
+    const { error } = await api
+      .POST("/api/v1/me/password", {
+        body: { current: me.has_password ? form.current : undefined, new: form.next },
+      })
+      .catch(unreachable("the password wasn't changed"));
     if (error) return setMsg({ ok: false, text: errorText(error) });
     setForm({ current: "", next: "", confirm: "" });
     setMsg({ ok: true, text: "Password changed. Other browsers were signed out." });
@@ -285,7 +277,9 @@ function Tokens() {
   /** Makes a token and shows it once, to copy now. */
   const create = async (e: FormEvent) => {
     e.preventDefault();
-    const { data, error } = await api.POST("/api/v1/me/tokens", { body: { name, scope } });
+    const { data, error } = await api
+      .POST("/api/v1/me/tokens", { body: { name, scope } })
+      .catch(unreachable("no token was made"));
     if (error || !data) return setError(errorText(error));
     setFresh(data.token);
     setName("");
@@ -295,7 +289,10 @@ function Tokens() {
   /** Revokes a token after asking, since anything using it stops working. */
   const revoke = async (t: TokenInfo) => {
     if (!window.confirm(`Revoke "${t.name}"? Anything using it stops working.`)) return;
-    await api.DELETE("/api/v1/me/tokens/{id}", { params: { path: { id: t.id } } });
+    const { error } = await api
+      .DELETE("/api/v1/me/tokens/{id}", { params: { path: { id: t.id } } })
+      .catch(unreachable("it still works"));
+    setError(error ? errorText(error) : "");
     load();
   };
   return (
@@ -402,7 +399,9 @@ function KitchenDevices() {
   /** Makes a token and shows its one-time link, as a full address to type or open on the device. */
   const create = async (e: FormEvent) => {
     e.preventDefault();
-    const { data, error } = await api.POST("/api/v1/kitchen-tokens", { body: { name } });
+    const { data, error } = await api
+      .POST("/api/v1/kitchen-tokens", { body: { name } })
+      .catch(unreachable("no device was added"));
     if (error || !data) return setError(errorText(error));
     setFresh(new URL(data.link, window.location.origin).href);
     setName("");
@@ -412,7 +411,10 @@ function KitchenDevices() {
   /** Revokes a device after asking; it's signed out on its next request. */
   const revoke = async (d: KitchenToken) => {
     if (!window.confirm(`Revoke "${d.name}"? It stops showing the plan at once.`)) return;
-    await api.DELETE("/api/v1/kitchen-tokens/{id}", { params: { path: { id: d.id } } });
+    const { error } = await api
+      .DELETE("/api/v1/kitchen-tokens/{id}", { params: { path: { id: d.id } } })
+      .catch(unreachable("it still shows the plan"));
+    setError(error ? errorText(error) : "");
     load();
   };
   /** Where a device's link stands. */
@@ -516,26 +518,27 @@ function Admin({ me }: { me: Me }) {
     u: UserInfo,
     change: { is_admin?: boolean; disabled?: boolean; household_id?: string },
   ) => {
-    const { error } = await api.PATCH("/api/v1/users/{id}", {
-      params: { path: { id: u.id } },
-      body: change,
-    });
+    const { error } = await api
+      .PATCH("/api/v1/users/{id}", { params: { path: { id: u.id } }, body: change })
+      .catch(unreachable());
     setError(error ? errorText(error) : "");
     load();
   };
   /** Adds someone, in an existing household or a new one of their own. */
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    const { error } = await api.POST("/api/v1/users", {
-      body: {
-        username: form.username,
-        display_name: form.display_name || undefined,
-        email: form.email || undefined,
-        password: form.password || undefined,
-        is_admin: form.is_admin,
-        household_id: form.household === "new" ? undefined : form.household,
-      },
-    });
+    const { error } = await api
+      .POST("/api/v1/users", {
+        body: {
+          username: form.username,
+          display_name: form.display_name || undefined,
+          email: form.email || undefined,
+          password: form.password || undefined,
+          is_admin: form.is_admin,
+          household_id: form.household === "new" ? undefined : form.household,
+        },
+      })
+      .catch(unreachable("they weren't added"));
     if (error) return setError(errorText(error));
     setError("");
     setForm({ ...form, username: "", display_name: "", email: "", password: "", is_admin: false });
@@ -544,8 +547,11 @@ function Admin({ me }: { me: Me }) {
   /** Adds an empty household to put people in. */
   const addHousehold = async (e: FormEvent) => {
     e.preventDefault();
-    const { error } = await api.POST("/api/v1/households", { body: { name: newHousehold } });
+    const { error } = await api
+      .POST("/api/v1/households", { body: { name: newHousehold } })
+      .catch(unreachable("it wasn't added"));
     if (error) return setError(errorText(error));
+    setError("");
     setNewHousehold("");
     load();
   };

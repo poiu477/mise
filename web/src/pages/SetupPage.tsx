@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, errorText } from "../api/client";
+import { api, errorText, unreachable } from "../api/client";
 import { useSession } from "../session";
 
 /** First run: the first person to open mise creates the admin account and the first household. */
@@ -24,14 +24,16 @@ export function SetupPage() {
     if (form.password !== form.confirm) return setError("The passwords don't match.");
     setBusy(true);
     setError("");
-    const { error } = await api.POST("/api/v1/auth/setup", {
-      body: {
-        username: form.username,
-        password: form.password,
-        display_name: form.display_name || undefined,
-        household: form.household || undefined,
-      },
-    });
+    const { error } = await api
+      .POST("/api/v1/auth/setup", {
+        body: {
+          username: form.username,
+          password: form.password,
+          display_name: form.display_name || undefined,
+          household: form.household || undefined,
+        },
+      })
+      .catch(unreachable("the account wasn't made"));
     setBusy(false);
     if (error) return setError(errorText(error));
     await refresh();
