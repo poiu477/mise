@@ -147,6 +147,22 @@ pub enum Op {
         /// The other food's name: "Steak Tips".
         b: String,
     },
+    /// Either food can stand in for the other: a `substitute` link both ways, as a version that swaps one for the
+    /// other shows. Both foods become yours, so matching from scratch keeps them and the link.
+    Substitute {
+        /// One food: "Broccoli".
+        food: String,
+        /// The other; the order doesn't matter: "Green Beans".
+        other: String,
+    },
+    /// Two foods a version swaps for each other are unrelated: neither another name for one food nor a substitute,
+    /// so the review queue stops asking about the swap. Kept by name, like `distinct`.
+    Unrelated {
+        /// One food's name: "Broccoli". Which is `a` and which `b` doesn't matter.
+        a: String,
+        /// The other food's name: "Carrots".
+        b: String,
+    },
 }
 
 fn default_kind() -> String {
@@ -436,18 +452,7 @@ pub async fn apply_in(tx: &mut Transaction<'_, Postgres>, op: &Op) -> Result<Str
             })
         }
         Op::Distinct { a, b } => {
-            let (a_key, b_key) = (distinct_name(a)?, distinct_name(b)?);
-            if a_key == b_key {
-                return refuse(format!(
-                    "'{a}' and '{b}' are one name, so there is no pair to tell apart"
-                ));
-            }
-            // One row per pair, whichever way round it was answered.
-            let (lo, hi) = if a_key < b_key {
-                (a_key, b_key)
-            } else {
-                (b_key, a_key)
-            };
+            let (lo, hi) = pair_names(a, b, "tell apart")?;
             let added = sqlx::query(
                 "INSERT INTO food_distinctions (a_name, b_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
             )
@@ -462,10 +467,87 @@ pub async fn apply_in(tx: &mut Transaction<'_, Postgres>, op: &Op) -> Result<Str
                 format!("{a} and {b} are different foods")
             })
         }
+        Op::Substitute { food, other } => {
+            let (a, b) = (find(tx, food).await?, find(tx, other).await?);
+            if a == b {
+                return refuse(format!(
+                    "'{food}' and '{other}' are one food, so neither can stand in for the other"
+                ));
+            }
+            let mut added = 0;
+            for (from, to) in [(a, b), (b, a)] {
+                added += sqlx::query(
+                    "INSERT INTO food_relations (id, from_food, to_food, kind, status)
+                     SELECT $1, $2, $3, 'substitute', 'reviewed'
+                     WHERE NOT EXISTS (SELECT 1 FROM food_relations WHERE from_food = $2 AND to_food = $3 AND kind = 'substitute')",
+                )
+                .bind(Uuid::now_v7())
+                .bind(from)
+                .bind(to)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+            }
+            // A substitute isn't unrelated: the newer answer stands.
+            let (lo, hi) = pair_names(food, other, "link")?;
+            sqlx::query("DELETE FROM unrelated_foods WHERE a_name = $1 AND b_name = $2")
+                .bind(&lo)
+                .bind(&hi)
+                .execute(&mut **tx)
+                .await?;
+            adopt(tx, a).await?;
+            adopt(tx, b).await?;
+            Ok(if added == 0 {
+                format!("{food} and {other}: already substitutes")
+            } else {
+                format!("{food} and {other} can stand in for each other")
+            })
+        }
+        Op::Unrelated { a, b } => {
+            let (lo, hi) = pair_names(a, b, "keep apart")?;
+            let added = sqlx::query(
+                "INSERT INTO unrelated_foods (a_name, b_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(&lo)
+            .bind(&hi)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            // Unrelated isn't a substitute either: the newer answer stands.
+            if let (Some(x), Some(y)) = (try_find(tx, a).await?, try_find(tx, b).await?) {
+                sqlx::query(
+                    "DELETE FROM food_relations WHERE kind = 'substitute'
+                       AND ((from_food = $1 AND to_food = $2) OR (from_food = $2 AND to_food = $1))",
+                )
+                .bind(x)
+                .bind(y)
+                .execute(&mut **tx)
+                .await?;
+            }
+            Ok(if added == 0 {
+                format!("{a} and {b}: already unrelated")
+            } else {
+                format!("{a} and {b} are unrelated")
+            })
+        }
     }
 }
 
-/// A food name as `food_distinctions` keeps it, or a refusal when nothing is left of it.
+/// Two food names as `food_distinctions` and `unrelated_foods` keep a pair: each by [`distinct_name`], the lesser
+/// first, so a pair has one row whichever way round it was answered. Refused when both are one name, since there is
+/// then no pair to `what` ("tell apart").
+fn pair_names(a: &str, b: &str, what: &str) -> Result<(String, String)> {
+    let (a_key, b_key) = (distinct_name(a)?, distinct_name(b)?);
+    match a_key.cmp(&b_key) {
+        std::cmp::Ordering::Less => Ok((a_key, b_key)),
+        std::cmp::Ordering::Greater => Ok((b_key, a_key)),
+        std::cmp::Ordering::Equal => refuse(format!(
+            "'{a}' and '{b}' are one name, so there is no pair to {what}"
+        )),
+    }
+}
+
+/// A food name as `food_distinctions` and `unrelated_foods` keep it, or a refusal when nothing is left of it.
 ///
 /// [`singular_key`], not `duplicate_key`: the two sides of a near-duplicate pair share a `duplicate_key` by
 /// definition (that is what put them in front of a person), so keying by it would store one name twice. This way
@@ -535,11 +617,12 @@ struct Exported {
 ///
 /// The database keeps what an edit left, not the edit, so the list is worked out from it, in an order that
 /// applies cleanly: the brands (`brand` for each added by hand, `unbrand` for each shipped one taken away), the
-/// pairs told apart (`distinct`), every
+/// pairs told apart (`distinct`) and said to be unrelated (`unrelated`), every
 /// food that is someone's own (`add`, which only adopts a food matching makes anyway), the
 /// names given by hand (`merge` where recipes use the name, since a rebuilt database has a food for it again;
 /// `alias` otherwise), where each of those foods sits (`set_parent` or `unparent`, parents before their kinds),
-/// properties (`set`) and measures (`density`, `item_size`). It reads the same every time for the same edits.
+/// the substitutes (`substitute`), properties (`set`) and measures (`density`, `item_size`). It reads the same
+/// every time for the same edits.
 ///
 /// Two edits leave nothing to read back, so they stay in a hand-written file: `unrelate` (a link that is gone),
 /// and `unparent` on a food from a bundle's food knowledge (it reads like one that never had a parent).
@@ -575,6 +658,14 @@ pub async fn export(pool: &PgPool) -> Result<Vec<Op>> {
             .context("reading food distinctions")?;
     for (a, b) in distinctions {
         ops.push(Op::Distinct { a, b });
+    }
+    let unrelated: Vec<(String, String)> =
+        sqlx::query_as("SELECT a_name, b_name FROM unrelated_foods ORDER BY a_name, b_name")
+            .fetch_all(pool)
+            .await
+            .context("reading unrelated foods")?;
+    for (a, b) in unrelated {
+        ops.push(Op::Unrelated { a, b });
     }
 
     for f in foods.iter().filter(|f| f.origin == "user") {
@@ -664,6 +755,23 @@ pub async fn export(pool: &PgPool) -> Result<Vec<Op>> {
     }
     placed.sort_by_key(|(depth, _)| *depth);
     ops.extend(placed.into_iter().map(|(_, op)| op));
+
+    // Substitutes, once a pair: the link is stored both ways. After the foods, which by now all exist.
+    let substitutes: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT from_food, to_food FROM food_relations WHERE kind = 'substitute' AND from_food < to_food",
+    )
+    .fetch_all(pool)
+    .await
+    .context("reading substitutes")?;
+    let mut pairs: Vec<(String, String)> = substitutes
+        .iter()
+        .filter_map(|(a, b)| Some((by_id.get(a)?.name.clone(), by_id.get(b)?.name.clone())))
+        .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+        .collect();
+    pairs.sort();
+    for (food, other) in pairs {
+        ops.push(Op::Substitute { food, other });
+    }
 
     for f in &foods {
         // Sorted by key: a JSON object's own order isn't promised.

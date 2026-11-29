@@ -15,9 +15,10 @@
 //! so running it again over the same recipes gives the same versions, numbers and choice order.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use mise_core::food_names::singular_key;
 use mise_core::proteins::{ounces, protein_of};
 use mise_core::text::normalize_name;
 use serde_json::json;
@@ -226,8 +227,8 @@ pub async fn derive_options(pool: &PgPool) -> Result<OptionStats> {
     let (mut a_variant, mut a_key, mut a_value) = (vec![], vec![], vec![]);
     let (mut o_dish, mut o_key, mut o_label, mut o_pos, mut o_choices, mut o_default) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
-    // (removed, added) -> (dishes, variants)
-    let mut swaps: HashMap<(Uuid, Uuid), (HashSet<Uuid>, usize)> = HashMap::new();
+    // (removed, added) -> (each dish's version that makes the swap, variants)
+    let mut swaps: HashMap<(Uuid, Uuid), (BTreeMap<Uuid, String>, usize)> = HashMap::new();
 
     for (dish_id, members) in &by_dish {
         // Versions come newest first, so a dish with no default set falls back to its newest version.
@@ -286,7 +287,7 @@ pub async fn derive_options(pool: &PgPool) -> Result<OptionStats> {
             let value = format!("v{}", i + 2);
             if let ([a], [r]) = (added.as_slice(), removed.as_slice()) {
                 let e = swaps.entry((*r, *a)).or_default();
-                e.0.insert(*dish_id);
+                e.0.insert(*dish_id, value.clone());
                 e.1 += n;
             }
             version_labels.insert(value.clone(), label);
@@ -399,7 +400,9 @@ pub async fn derive_options(pool: &PgPool) -> Result<OptionStats> {
 
     // Swaps seen across several dishes, both directions combined: similar names suggest one food under two
     // names, others a substitution.
-    let mut pairs: HashMap<(Uuid, Uuid), (HashSet<Uuid>, usize, usize)> = HashMap::new(); // dishes, a→b, b→a
+    // a, b -> (each dish's version, a→b variants, b→a variants)
+    type Seen = (BTreeMap<Uuid, String>, usize, usize);
+    let mut pairs: HashMap<(Uuid, Uuid), Seen> = HashMap::new();
     for ((removed, added), (dishes, variants)) in &swaps {
         let key = if removed < added {
             (*removed, *added)
@@ -407,29 +410,59 @@ pub async fn derive_options(pool: &PgPool) -> Result<OptionStats> {
             (*added, *removed)
         };
         let e = pairs.entry(key).or_default();
-        e.0.extend(dishes);
+        e.0.extend(dishes.iter().map(|(d, v)| (*d, v.clone())));
         if key.0 == *removed {
             e.1 += variants
         } else {
             e.2 += variants
         }
     }
+    // Pairs a person has answered aren't asked again: one they called substitutes has the link (by food), one they
+    // called unrelated is kept by name (`unrelated_foods`), and one they called two names for one food is a food.
+    let substitutes: HashSet<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT from_food, to_food FROM food_relations WHERE kind = 'substitute'")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let unrelated: HashSet<(String, String)> =
+        sqlx::query_as("SELECT a_name, b_name FROM unrelated_foods")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    let answered = |a: &Uuid, b: &Uuid| {
+        let (x, y) = (singular_key(&name_of(a)), singular_key(&name_of(b)));
+        substitutes.contains(&(*a, *b)) || unrelated.contains(&if x < y { (x, y) } else { (y, x) })
+    };
     sqlx::query("DELETE FROM review_items WHERE kind = 'food_swap' AND status = 'open'")
         .execute(&mut *tx)
         .await?;
-    for ((removed, added), (dishes, forward, backward)) in pairs
+    for ((a, b), (dishes, a_to_b, b_to_a)) in pairs
         .iter()
         .filter(|(_, (d, _, _))| d.len() >= MIN_SWAP_DISHES)
+        .filter(|((a, b), _)| !answered(a, b))
     {
+        // The food the usual version has comes first, and the one swapped in for it second; on a tie, by name, so
+        // the item reads the same on every run.
+        let (from, to, forward, backward) = if (a_to_b, name_of(b)) >= (b_to_a, name_of(a)) {
+            (a, b, a_to_b, b_to_a)
+        } else {
+            (b, a, b_to_a, a_to_b)
+        };
         let variants = forward + backward;
-        let (rn, an) = (name_of(removed), name_of(added));
+        let (rn, an) = (name_of(from), name_of(to));
         let (nr, na) = (normalize_name(&rn), normalize_name(&an));
         let alike = nr.contains(&na) || na.contains(&nr) || strsim::sorensen_dice(&nr, &na) >= 0.6;
+        let in_dishes: Vec<_> = dishes
+            .iter()
+            .map(|(dish, version)| json!({ "dish_id": dish, "version": version }))
+            .collect();
         sqlx::query("INSERT INTO review_items (id, kind, subject, proposal, confidence) VALUES ($1, 'food_swap', $2, $3, $4)")
             .bind(Uuid::now_v7())
-            .bind(json!({ "from_food": removed, "from_name": rn, "to_food": added, "to_name": an }))
+            .bind(json!({ "from_food": from, "from_name": rn, "to_food": to, "to_name": an }))
             .bind(json!({ "suggestion": if alike { "alias" } else { "substitute" }, "dishes": dishes.len(), "variants": variants,
-                          "from_to": forward, "to_from": backward }))
+                          "from_to": forward, "to_from": backward, "in_dishes": in_dishes }))
             .bind((dishes.len() as f32 / 10.0).min(1.0))
             .execute(&mut *tx)
             .await?;
