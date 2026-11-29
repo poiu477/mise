@@ -183,7 +183,12 @@ fn quantities(text: &str, offset: usize) -> Vec<Found> {
             }) {
                 return None;
             }
-            let (amount, _) = parse_number(c.get(1).unwrap().as_str().trim())?;
+            // A number read only in part ("4 / 6", not a recipe's fraction) is left as written.
+            let number = c.get(1).unwrap().as_str().trim();
+            let (amount, used) = parse_number(number)?;
+            if used != number.len() {
+                return None;
+            }
             let unit = Unit::parse(c.get(2).unwrap().as_str())?;
             Some(Found {
                 start: offset + m.start(),
@@ -1169,6 +1174,17 @@ used 2 tsp kosher salt) and pepper."
     }
 
     #[test]
+    fn a_spaced_slash_that_is_no_recipe_fraction_stays_as_written() {
+        let t = parse("Divide 4 / 6 cups of the rice between bowls.", &lines());
+        assert_eq!(t.amounts().count(), 0);
+        let c = ctx(2.0, &none);
+        assert_eq!(
+            render(&t, 3.0, &c).text,
+            "Divide 4 / 6 cups of the rice between bowls."
+        );
+    }
+
+    #[test]
     fn an_amount_links_to_a_line_by_whole_words() {
         let lines = vec![
             ("peas".to_string(), "Peas".to_string()),
@@ -1215,7 +1231,9 @@ used 2 tsp kosher salt) and pepper."
         }
 
         #[test]
-        fn a_spaced_fraction_in_a_step_is_the_fraction(n in 1u32..=3, d in 4u32..=8) {
+        fn a_spaced_fraction_in_a_step_is_the_fraction(
+            n in 1u32..=3, d in prop::sample::select(vec![4u32, 8]),
+        ) {
             let t = parse(&format!("Pour in {n} / {d} cup stock."), &[]);
             let base = t.amounts().find_map(|p| match p {
                 Part::Amount { base, .. } => Some(base.clone()),

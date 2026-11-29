@@ -574,8 +574,10 @@ impl fmt::Display for Quantity {
     }
 }
 
-/// Read a number at the start of `s` as recipes write it: "2", "1.5", "½", "1½", "1 1⁄2", "3/4", "1 ½".
-/// Returns the value and how many bytes it used.
+/// Read a number at the start of `s` as recipes write it: "2", "1.5", "½", "1½", "1 1⁄2", "3/4", "1 ½", "1-1/2".
+/// A slash with spaces round it ("1 / 2") makes a fraction only where it reads as a recipe's: less than one, in
+/// halves, thirds, quarters, eighths or sixteenths; "serves 4 / 6" is 4. Returns the value and how many bytes it
+/// used.
 pub fn parse_number(s: &str) -> Option<(f64, usize)> {
     let glyph = |c: char| {
         GLYPHS
@@ -605,10 +607,11 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
     }
     // "3/4", "3⁄4" or "3 / 4" directly. Text extracted from printed cards sometimes loses the space in a mixed
     // number: "11⁄2" is 1½ and "31⁄4" is 3¼ (a recipe never writes 5½ as eleven halves).
-    if let Some((den, used)) = fraction_tail(&s[i..]) {
+    if let Some((den, used, spaced)) = fraction_tail(&s[i..])
+        && (!spaced || recipe_fraction(value, den))
+    {
         let n = value as u64;
-        let glued = !s[i..].starts_with(' ');
-        if glued && n >= 10 && den <= 16.0 && !n.is_multiple_of(10) && ((n % 10) as f64) < den {
+        if !spaced && n >= 10 && den <= 16.0 && !n.is_multiple_of(10) && ((n % 10) as f64) < den {
             return Some(((n / 10) as f64 + (n % 10) as f64 / den, i + used));
         }
         return Some((value / den, i + used));
@@ -638,9 +641,10 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
                 j += 1;
             }
             if j > 0
-                && let Some((den, used)) = fraction_tail(&trimmed[j..])
+                && let Some((den, used, spaced)) = fraction_tail(&trimmed[j..])
+                && let Ok(num) = trimmed[..j].parse::<f64>()
+                && (!spaced || recipe_fraction(num, den))
             {
-                let num: f64 = trimmed[..j].parse().ok()?;
                 value += num / den;
                 return Some((value, i + skipped + j + used));
             }
@@ -649,9 +653,18 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
     Some((value, i))
 }
 
-/// "/4", "⁄4" (fraction slash) or "∕4" (division slash, in some extracted text) → (4, bytes used). Spaces may
-/// stand either side of the slash: " / 4".
-fn fraction_tail(s: &str) -> Option<(f64, usize)> {
+/// The denominators recipes write: halves, thirds, quarters, eighths, and sixteenths for a pinch.
+const RECIPE_DENOMINATORS: [f64; 5] = [2.0, 3.0, 4.0, 8.0, 16.0];
+
+/// Whether a fraction written with spaces round its slash reads as a recipe's amount: less than one, over a
+/// denominator recipes use. "1 / 2 cup" is half a cup, but "serves 4 / 6" and "3 / 2" are not fractions.
+fn recipe_fraction(num: f64, den: f64) -> bool {
+    num < den && RECIPE_DENOMINATORS.contains(&den)
+}
+
+/// "/4", "⁄4" (fraction slash) or "∕4" (division slash, in some extracted text) → (4, bytes used, whether spaces
+/// stand round the slash, as in " / 4"). A spaced fraction counts only where [`recipe_fraction`] says it is one.
+fn fraction_tail(s: &str) -> Option<(f64, usize, bool)> {
     let spaced = |t: &str| t.len() - t.trim_start_matches(' ').len();
     let before = spaced(s);
     let sep = match s[before..].chars().next()? {
@@ -666,7 +679,7 @@ fn fraction_tail(s: &str) -> Option<(f64, usize)> {
         return None;
     }
     let den: f64 = s[start..start + n].parse().ok()?;
-    (den > 0.0).then_some((den, start + n))
+    (den > 0.0).then_some((den, start + n, before + after > 0))
 }
 
 /// A fraction at the start of `s`: a glyph ("¾") or digits over digits ("1/2", "1 ⁄ 2"), with the bytes it used.
@@ -678,8 +691,8 @@ fn fraction(s: &str) -> Option<(f64, usize)> {
     }
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
     let num: f64 = s.get(..n).filter(|d| !d.is_empty())?.parse().ok()?;
-    let (den, used) = fraction_tail(&s[n..])?;
-    Some((num / den, n + used))
+    let (den, used, spaced) = fraction_tail(&s[n..])?;
+    (!spaced || recipe_fraction(num, den)).then_some((num / den, n + used))
 }
 
 /// Number words used in step text ("juice from one lemon wedge (two wedges for 4)").
@@ -727,6 +740,29 @@ mod tests {
         );
         assert_eq!(parse_number("1⁄2 tsp").map(|x| x.0), Some(0.5));
         assert_eq!(parse_number("1∕3 cup").map(|x| x.0), Some(1.0 / 3.0));
+    }
+
+    #[test]
+    fn a_spaced_slash_makes_a_fraction_only_where_a_recipe_would() {
+        /// The number read and what is left after it.
+        fn read(s: &str) -> Option<(f64, &str)> {
+            parse_number(s).map(|(v, used)| (v, &s[used..]))
+        }
+        assert_eq!(read("1 / 2 cup"), Some((0.5, " cup")));
+        assert_eq!(read("3 ⁄ 4 tsp"), Some((0.75, " tsp")));
+        assert_eq!(read("1 / 16 tsp"), Some((1.0 / 16.0, " tsp")));
+        assert_eq!(read("1 1 / 2 cups"), Some((1.5, " cups")));
+        assert_eq!(read("2-1 / 4 cups"), Some((2.25, " cups")));
+        // Not a recipe's fraction: the first number stands alone.
+        assert_eq!(read("4 / 6 servings"), Some((4.0, " / 6 servings")));
+        assert_eq!(read("3 / 2 cups"), Some((3.0, " / 2 cups")));
+        assert_eq!(read("1 / 5 cup"), Some((1.0, " / 5 cup")));
+        assert_eq!(read("1 4 / 6 cups"), Some((1.0, " 4 / 6 cups")));
+        // Glued forms are left as they were, over any denominator.
+        assert_eq!(read("3/4 cup"), Some((0.75, " cup")));
+        assert_eq!(read("5⁄6 cup"), Some((5.0 / 6.0, " cup")));
+        assert_eq!(read("11⁄2 tsp"), Some((1.5, " tsp")));
+        assert_eq!(read("3/2 cups"), Some((1.5, " cups")));
     }
 
     #[test]
@@ -878,6 +914,11 @@ mod tests {
         (2u32..=16).prop_flat_map(|d| (1..d.min(10), Just(d)))
     }
 
+    /// A fraction below one over a denominator recipes write, which may have spaces round its slash.
+    fn recipe_fraction() -> impl Strategy<Value = (u32, u32)> {
+        prop::sample::select(vec![2u32, 3, 4, 8, 16]).prop_flat_map(|d| (1..d.min(10), Just(d)))
+    }
+
     /// The slashes recipes write a fraction with: solidus, fraction slash, division slash.
     fn slash() -> impl Strategy<Value = &'static str> {
         prop::sample::select(vec!["/", "⁄", "∕"])
@@ -894,8 +935,27 @@ mod tests {
 
     proptest! {
         #[test]
+        fn a_glued_fraction_reads_over_any_denominator((n, d) in fraction(), slash in slash()) {
+            let text = format!("{n}{slash}{d} cup");
+            let (value, used) = parse_number(&text).unwrap();
+            prop_assert!(close(value, f64::from(n) / f64::from(d)), "{text:?} read as {value}");
+            prop_assert_eq!(&text[used..], " cup");
+        }
+
+        #[test]
+        fn a_spaced_slash_is_a_fraction_only_as_a_recipe_writes_one(
+            n in 1u32..=24, d in 1u32..=24, slash in slash(),
+        ) {
+            let text = format!("{n} {slash} {d} people");
+            let (value, _) = parse_number(&text).unwrap();
+            let fraction = n < d && [2, 3, 4, 8, 16].contains(&d);
+            let want = if fraction { f64::from(n) / f64::from(d) } else { f64::from(n) };
+            prop_assert!(close(value, want), "{text:?} read as {value}, not {want}");
+        }
+
+        #[test]
         fn a_fraction_reads_the_same_with_spaces_around_its_slash(
-            (n, d) in fraction(), slash in slash(), before in gap(), after in gap(),
+            (n, d) in recipe_fraction(), slash in slash(), before in gap(), after in gap(),
         ) {
             let text = format!("{n}{before}{slash}{after}{d} cup");
             let (value, used) = parse_number(&text).unwrap();
@@ -905,7 +965,7 @@ mod tests {
 
         #[test]
         fn a_mixed_number_reads_whole_however_it_is_joined(
-            whole in 1u32..=20, (n, d) in fraction(), slash in slash(),
+            whole in 1u32..=20, (n, d) in recipe_fraction(), slash in slash(),
             join in prop::sample::select(vec![" ", "-"]), before in gap(), after in gap(),
         ) {
             // "1 1/2", "1-1/2", "1 1 / 2", "1-1 ⁄ 2".
