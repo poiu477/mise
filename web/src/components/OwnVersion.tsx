@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { api, errorText } from "../api/client";
+import { api, errorText, unreachable } from "../api/client";
 
 /** "Make my own version": copies the version into the household and opens the copy in the editor. The dish's
  * cached pages are dropped first, so coming back from the editor shows the copy among the versions. */
@@ -18,10 +18,7 @@ export function OwnVersion({ variantId }: { variantId: string }) {
     setFailure(null);
     const { data, error: failed } = await api
       .POST("/api/v1/variants/{id}/fork", { params: { path: { id: variantId } } })
-      .catch(() => ({
-        data: undefined,
-        error: { error: "can't reach the server, so nothing was copied" },
-      }));
+      .catch(unreachable("nothing was copied"));
     setBusy(false);
     if (!data) return setFailure({ variantId, text: errorText(failed) });
     await queryClient.invalidateQueries({ queryKey: ["dish"] });

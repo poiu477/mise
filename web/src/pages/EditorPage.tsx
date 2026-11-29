@@ -1,7 +1,14 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, errorText, type FoodRef, type Recipe, type Visibility } from "../api/client";
+import {
+  api,
+  errorText,
+  unreachable,
+  type FoodRef,
+  type Recipe,
+  type Visibility,
+} from "../api/client";
 import { answer, Refused } from "../api/query";
 import { draftOf, inputOf, linesOf, readingText, type Draft } from "../editor";
 import { useAccount, useSession } from "../session";
@@ -133,16 +140,12 @@ function Editor({ recipe }: { recipe: Recipe | null }) {
     e.preventDefault();
     setSaving(true);
     setError("");
-    const unreachable = () => ({
-      data: undefined,
-      error: { error: "can't reach the server, so that wasn't saved" },
-    });
     const body = inputOf(draft);
     const sent = stored
       ? await api
           .PUT("/api/v1/recipes/{id}", { params: { path: { id: stored.id } }, body })
-          .catch(unreachable)
-      : await api.POST("/api/v1/recipes", { body }).catch(unreachable);
+          .catch(unreachable())
+      : await api.POST("/api/v1/recipes", { body }).catch(unreachable());
     if (!sent.data) {
       setSaving(false);
       return setError(errorText(sent.error));
@@ -159,7 +162,7 @@ function Editor({ recipe }: { recipe: Recipe | null }) {
           bodySerializer: (file) => file as unknown as Blob,
           headers: { "Content-Type": photo.type || "application/octet-stream" },
         })
-        .catch(unreachable);
+        .catch(unreachable());
       if (!put.data) {
         setSaving(false);
         await refresh();
@@ -169,7 +172,7 @@ function Editor({ recipe }: { recipe: Recipe | null }) {
     } else if (dropPhoto && saved.image) {
       const gone = await api
         .DELETE("/api/v1/recipes/{id}/photo", { params: { path } })
-        .catch(unreachable);
+        .catch(unreachable());
       if (!gone.data) {
         setSaving(false);
         await refresh();
@@ -192,7 +195,7 @@ function Editor({ recipe }: { recipe: Recipe | null }) {
     setError("");
     const { error: failed } = await api
       .DELETE("/api/v1/recipes/{id}", { params: { path: { id: stored.id } } })
-      .catch(() => ({ error: { error: "can't reach the server, so it wasn't deleted" } }));
+      .catch(unreachable("it wasn't deleted"));
     if (failed) return setError(errorText(failed));
     await refresh();
     navigate("/");

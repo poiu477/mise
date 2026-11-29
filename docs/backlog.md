@@ -77,20 +77,6 @@ From the code review's data-integrity findings.
 - **Done when:** tests import a file and a page with NUL characters cleanly, import again after a failure midway,
   refuse `prune` with an empty bundle, and answer 409 to the second of two edits made from one copy.
 
-### T48 · The web app on a bad connection
-
-From the code review's frontend findings.
-
-- Many mutations have no `.catch`, so a failed request leaves their button stuck; the plan's +/− taps race each other;
-  the service worker's network-first fetch has no timeout, so the app can hang on a weak signal; the cache version is a
-  constant edited by hand and cache storage grows without limit; error text fails WCAG contrast in dark mode; there is
-  no app-level error page.
-- **Touches:** `web/src/`, `web/public/sw.js`.
-- **Needs:** T41 not in flight.
-- **Done when:** browser journeys with requests failing (Playwright's `route.abort`) leave every button usable and say
-  what failed; rapid taps on + land the right count; a stalled network falls back to the cache within a few seconds;
-  axe passes in dark mode; a thrown render error shows the error page.
-
 ### T49 · Tests for dish grouping and the ingest modules
 
 From the code review. Most of dish grouping (drift splits, protein swaps, twins across lineages) is reached only by the

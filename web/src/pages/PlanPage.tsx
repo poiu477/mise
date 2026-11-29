@@ -1,7 +1,14 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
-import { api, errorText, type DishSummary, type Plan, type PlanEntry } from "../api/client";
+import {
+  api,
+  errorText,
+  unreachable,
+  type DishSummary,
+  type Plan,
+  type PlanEntry,
+} from "../api/client";
 import { answer, queryClient, Refused } from "../api/query";
 import { maxServings } from "../recipe";
 import { useAccount } from "../session";
@@ -31,36 +38,69 @@ export function PlanPage() {
         : "Can't reach the server. Planning needs it; the shopping list works offline."
       : "");
 
+  // Only the latest change's answer goes on screen: an earlier one arriving late would undo a newer one.
+  const latest = useRef(0);
+  // The serving count each dish is heading for while a change to it is on its way, by plan entry.
+  const heading = useRef(new Map<string, number>());
+
   /** Moves to the week `n` weeks away. */
   const go = (n: number) => setParams({ week: addWeeks(week, n) });
-  /** Every change answers with the whole plan, which replaces the one on screen. */
-  const run = async (call: () => Promise<{ data?: Plan; error?: unknown }>) => {
+  /** Sends one change. Every change answers with the whole plan, which replaces the one on screen unless a newer
+   * change has been made since (`stale`), whose answer will. A failure says so, and the plan is loaded again to show
+   * what the server has. Returns whether it went through. */
+  const run = async (
+    call: () => Promise<{ data?: Plan; error?: unknown }>,
+    stale = () => false,
+  ): Promise<boolean> => {
+    const mine = ++latest.current;
     setFailure(null);
     // A reload still on its way would put back the plan from before this change.
     await queryClient.cancelQueries({ queryKey: key });
-    const { data, error: failed } = await call().catch(() => ({
-      data: undefined,
-      error: { error: "can't reach the server, so that wasn't saved" },
-    }));
-    if (data) queryClient.setQueryData(key, data);
-    else {
+    const { data, error: failed } = await call().catch(unreachable());
+    if (!data) {
       setFailure({ week, text: errorText(failed) });
       queryClient.invalidateQueries({ queryKey: key });
+      return false;
     }
+    if (mine === latest.current && !stale()) queryClient.setQueryData(key, data);
+    return true;
   };
   /** Adds a dish at its usual version: 2 servings if it was published for 2, else its first published size. */
   const add = (d: DishSummary) => {
     const variant_id = d.default_variant;
     if (variant_id) run(() => api.POST("/api/v1/plan/entries", { body: { week, variant_id } }));
   };
-  /** Changes how many servings of one dish are planned. */
-  const setServings = (e: PlanEntry, servings: number) =>
-    run(() =>
-      api.PATCH("/api/v1/plan/entries/{id}", {
-        params: { path: { id: e.id } },
-        body: { servings },
-      }),
+  /** One more (`by` 1) or one fewer (-1) serving of a dish. The count shows at once and each tap counts from the
+   * last one, not from what the server has said so far. One change per dish is on its way at a time; taps made
+   * meanwhile go as one more change once it's through, so quick taps land on the count tapped to. */
+  const step = async (e: PlanEntry, by: number) => {
+    const counts = heading.current;
+    const from = counts.get(e.id) ?? e.servings;
+    const to = Math.min(maxServings(e.yields), Math.max(1, from + by));
+    if (to === from) return;
+    const sending = counts.has(e.id);
+    counts.set(e.id, to);
+    queryClient.setQueryData<Plan>(
+      key,
+      (p) =>
+        p && { ...p, entries: p.entries.map((x) => (x.id === e.id ? { ...x, servings: to } : x)) },
     );
+    if (sending) return;
+    for (;;) {
+      const servings = counts.get(e.id)!;
+      const changed = () => counts.get(e.id) !== servings;
+      const sent = await run(
+        () =>
+          api.PATCH("/api/v1/plan/entries/{id}", {
+            params: { path: { id: e.id } },
+            body: { servings },
+          }),
+        changed,
+      );
+      if (!sent || !changed()) break;
+    }
+    counts.delete(e.id);
+  };
   /** Takes a dish off the plan. */
   const remove = (e: PlanEntry) =>
     run(() => api.DELETE("/api/v1/plan/entries/{id}", { params: { path: { id: e.id } } }));
@@ -112,7 +152,7 @@ export function PlanPage() {
                 <div className="stepper small">
                   <button
                     type="button"
-                    onClick={() => setServings(e, e.servings - 1)}
+                    onClick={() => step(e, -1)}
                     disabled={e.servings <= 1}
                     aria-label={`Fewer servings of ${e.title}`}
                   >
@@ -121,7 +161,7 @@ export function PlanPage() {
                   <output aria-live="polite">{e.servings}</output>
                   <button
                     type="button"
-                    onClick={() => setServings(e, e.servings + 1)}
+                    onClick={() => step(e, 1)}
                     disabled={e.servings >= maxServings(e.yields)}
                     aria-label={`More servings of ${e.title}`}
                   >
