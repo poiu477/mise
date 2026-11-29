@@ -464,6 +464,38 @@ mod tests {
     }
 
     #[test]
+    fn hyphenated_and_spaced_fractions_are_one_number() {
+        // A range never runs downwards, so "1-1/2" is one and a half, not one to a half.
+        assert_eq!(read("1-1/2 cups flour"), line(1.5, "cup", "flour", None));
+        assert_eq!(read("2-¾ cups stock"), line(2.75, "cup", "stock", None));
+        assert_eq!(read("1 / 2 cup sugar"), line(0.5, "cup", "sugar", None));
+        assert_eq!(
+            read("1 1 / 2 tsp salt"),
+            line(1.5, "teaspoon", "salt", None)
+        );
+    }
+
+    #[test]
+    fn quarts_pints_sticks_and_packets_are_units() {
+        assert_eq!(
+            read("1 quart vegetable stock"),
+            line(1.0, "quart", "vegetable stock", None)
+        );
+        assert_eq!(
+            read("2 pints cherry tomatoes"),
+            line(2.0, "pint", "cherry tomatoes", None)
+        );
+        assert_eq!(
+            read("1 stick butter, softened"),
+            line(1.0, "stick", "butter", Some("softened"))
+        );
+        assert_eq!(
+            read("2 packets stock concentrate"),
+            line(2.0, "packet", "stock concentrate", None)
+        );
+    }
+
+    #[test]
     fn a_range_takes_its_lower_end() {
         assert_eq!(
             read("2-3 cloves garlic"),
@@ -590,6 +622,10 @@ mod tests {
             "1 lb x",
             "1 g x",
             "1 kg x",
+            "1 quart x",
+            "1 pint x",
+            "1 stick x",
+            "1 packet x",
             "1 pinch x",
             "1 clove x",
             "1 x",

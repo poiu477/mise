@@ -347,6 +347,57 @@ mod tests {
         );
     }
 
+    /// 1 to 99 as a recipe spells it, with `join` between the tens and the ones: "thirty-five".
+    fn spelled(n: u32, join: &str) -> String {
+        const ONES: [&str; 20] = [
+            "",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+            "nineteen",
+        ];
+        const TENS: [&str; 10] = [
+            "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+        ];
+        match (n / 10, n % 10) {
+            _ if n < 20 => ONES[n as usize].to_string(),
+            (t, 0) => TENS[t as usize].to_string(),
+            (t, o) => format!("{}{join}{}", TENS[t as usize], ONES[o as usize]),
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_number_spelled_out_is_read_whole(
+            n in 1u32..=99,
+            join in proptest::sample::select(vec!["-", " "]),
+            capital in proptest::bool::ANY,
+        ) {
+            let mut words = spelled(n, join);
+            if capital {
+                words = words[..1].to_uppercase() + &words[1..];
+            }
+            let step = format!("Simmer, stirring now and then, {words} minutes.");
+            let want = format!("{words} minutes");
+            proptest::prop_assert_eq!(found(&step), [(want.as_str(), n * 60, None)]);
+        }
+    }
+
     #[test]
     fn a_time_used_as_a_describing_word() {
         assert_eq!(

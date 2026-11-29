@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(m(7.3, Unit::Oz), "7½ oz");
         assert_eq!(m(7.0, Unit::Oz), "7 oz");
         assert_eq!(m(0.6, Unit::Oz), "¾ oz");
-        assert_eq!(m(1.1, Unit::Lb), "1¼ lb");
+        assert_eq!(m(1.1, Unit::Lb), "1 lb 2 oz");
         assert_eq!(m(1.2, Unit::Count("clove".into())), "1½ cloves");
         assert_eq!(m(0.3, Unit::Count("lime".into())), "½ lime");
         assert_eq!(m(2.2, Unit::Pinch), "3 pinches");
@@ -764,5 +764,100 @@ mod tests {
         assert!(q(3.0, Unit::Tsp).same_as(&q(1.0, Unit::Tbsp)));
         assert!(q(0.25, Unit::Cup).same_as(&q(4.0, Unit::Tbsp)));
         assert!(!q(1.0, Unit::Tbsp).same_as(&q(1.0, Unit::Oz)));
+    }
+
+    #[test]
+    fn pounds_measure_up_to_the_next_half_ounce() {
+        let m = |a: f64| q(a, Unit::Lb).measured().to_string();
+        // A quarter pound reads in pounds; anything else is pounds and the ounces over, as the shopping list writes it.
+        assert_eq!(m(1.5), "1½ lb");
+        assert_eq!(m(1.25), "1¼ lb");
+        assert_eq!(m(1.875), "1 lb 14 oz");
+        assert_eq!(m(1.01), "1 lb ½ oz");
+        assert_eq!(m(2.2), "2 lb 3½ oz");
+        // Under a pound, ounces.
+        assert_eq!(m(0.6), "10 oz");
+        assert_eq!(m(0.75), "¾ lb");
+    }
+
+    #[test]
+    fn quarts_and_pints_are_volumes_and_sticks_and_packets_count() {
+        let cups = |word: &str| Unit::parse(word).and_then(|u| q(1.0, u).in_unit(&Unit::Cup));
+        assert_eq!(cups("quart"), Some(4.0));
+        assert_eq!(cups("quarts"), Some(4.0));
+        assert_eq!(cups("qt"), Some(4.0));
+        assert_eq!(cups("pint"), Some(2.0));
+        assert_eq!(cups("pints"), Some(2.0));
+        assert_eq!(cups("pt"), Some(2.0));
+        assert_eq!(Unit::parse("sticks"), Some(Unit::Count("stick".into())));
+        assert_eq!(Unit::parse("packet"), Some(Unit::Count("packet".into())));
+        assert_eq!(Unit::parse("packets"), Some(Unit::Count("packet".into())));
+    }
+
+    use proptest::prelude::*;
+
+    /// A fraction below one as (numerator, denominator). Numerators stay single digits: "11⁄2" is how extracted
+    /// text writes 1½, so two-digit numerators read another way on purpose.
+    fn fraction() -> impl Strategy<Value = (u32, u32)> {
+        (2u32..=16).prop_flat_map(|d| (1..d.min(10), Just(d)))
+    }
+
+    /// The slashes recipes write a fraction with: solidus, fraction slash, division slash.
+    fn slash() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["/", "⁄", "∕"])
+    }
+
+    /// Nothing, or a space.
+    fn gap() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["", " "])
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    proptest! {
+        #[test]
+        fn a_fraction_reads_the_same_with_spaces_around_its_slash(
+            (n, d) in fraction(), slash in slash(), before in gap(), after in gap(),
+        ) {
+            let text = format!("{n}{before}{slash}{after}{d} cup");
+            let (value, used) = parse_number(&text).unwrap();
+            prop_assert!(close(value, f64::from(n) / f64::from(d)), "{text:?} read as {value}");
+            prop_assert_eq!(&text[used..], " cup");
+        }
+
+        #[test]
+        fn a_mixed_number_reads_whole_however_it_is_joined(
+            whole in 1u32..=20, (n, d) in fraction(), slash in slash(),
+            join in prop::sample::select(vec![" ", "-"]), before in gap(), after in gap(),
+        ) {
+            // "1 1/2", "1-1/2", "1 1 / 2", "1-1 ⁄ 2".
+            let text = format!("{whole}{join}{n}{before}{slash}{after}{d} cups");
+            let (value, used) = parse_number(&text).unwrap();
+            let want = f64::from(whole) + f64::from(n) / f64::from(d);
+            prop_assert!(close(value, want), "{text:?} read as {value}, not {want}");
+            prop_assert_eq!(&text[used..], " cups");
+        }
+
+        #[test]
+        fn pounds_measure_up_by_less_than_half_an_ounce(hundredths in 25u32..=5000) {
+            let lb = f64::from(hundredths) / 100.0;
+            let measured = q(lb, Unit::Lb).measured().in_unit(&Unit::Oz).unwrap();
+            let oz = lb * 16.0;
+            prop_assert!(measured >= oz * (1.0 - SLACK), "{lb} lb measured as {measured} oz");
+            prop_assert!(measured < oz + 0.5, "{lb} lb measured as {measured} oz");
+        }
+
+        #[test]
+        fn a_measure_is_never_under_by_more_than_a_sources_stored_decimals(
+            thousandths in 1u32..=2_000_000,
+            unit in prop::sample::select(vec![Unit::Tsp, Unit::Tbsp, Unit::Cup, Unit::Oz, Unit::Lb, Unit::G, Unit::Ml]),
+        ) {
+            // ⅔ cup stored as 0.67 is ⅔ cup; the tolerance that allows is relative, so it holds at any size.
+            let a = f64::from(thousandths) / 1000.0;
+            let total = q(a, unit.clone()).measured().in_unit(&unit).unwrap();
+            prop_assert!(total >= a * (1.0 - SLACK) - 1e-9, "{a} {unit:?} measured as {total}");
+        }
     }
 }

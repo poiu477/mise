@@ -595,6 +595,88 @@ mod tests {
     }
 
     #[test]
+    fn plurals_fold_however_they_are_made() {
+        for (plural, singular) in [
+            ("Cookies", "cookie"),
+            ("Pies", "pie"),
+            ("Hand Pies", "hand pie"),
+            ("Brownies", "brownie"),
+            ("Veggies", "veggie"),
+            ("Bay Leaves", "bay leaf"),
+            ("Loaves", "loaf"),
+            ("Halves", "half"),
+            ("Chilies", "chili"),
+            ("Cherries", "cherry"),
+            ("Anchovies", "anchovy"),
+            ("Olives", "olive"),
+            ("Cloves", "clove"),
+            ("Potatoes", "potato"),
+        ] {
+            assert_eq!(singular_key(plural), singular, "{plural}");
+            assert!(same_food(plural, singular), "{plural}");
+        }
+        // A kind of leaf still reads as one through its plural.
+        assert_eq!(
+            relate("Basil Leaves", "Basil", &none()),
+            Some(Relation::KindOf)
+        );
+    }
+
+    #[test]
+    fn only_a_whole_brand_narrows() {
+        let brands = Brands::new(["Turkey Creek Farms"]);
+        assert_eq!(
+            relate("Turkey Creek Farms Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+        // One word of a brand is only a word: turkey bacon is not a kind of bacon.
+        assert_ne!(
+            relate("Turkey Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+        assert_ne!(
+            relate("Creek Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+    }
+
+    #[test]
+    fn a_spice_is_not_a_kind_of_the_plant() {
+        // Peppercorns aren't bell peppers, and dried ground ginger isn't the fresh root.
+        for (spice, plant) in [
+            ("Black Pepper", "Pepper"),
+            ("White Pepper", "Pepper"),
+            ("Ground Black Pepper", "Pepper"),
+            ("Ground Ginger", "Ginger"),
+            ("Ground Turmeric", "Turmeric"),
+            ("Ground Mustard", "Mustard"),
+        ] {
+            assert_eq!(
+                relate(spice, plant, &none()),
+                Some(Relation::Related),
+                "{spice}"
+            );
+        }
+        // Narrowing words still narrow everything else, and the spice itself.
+        assert_eq!(
+            relate("Ground Black Pepper", "Black Pepper", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Fresh Ginger", "Ginger", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Ground Beef", "Beef", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Green Bell Pepper", "Bell Pepper", &none()),
+            Some(Relation::KindOf)
+        );
+    }
+
+    #[test]
     fn narrowing_words_make_a_kind_of() {
         assert_eq!(
             relate("Chopped Chicken Breast", "Chicken Breast", &none()),

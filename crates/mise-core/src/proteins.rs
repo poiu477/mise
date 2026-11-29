@@ -156,6 +156,46 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_names_the_animal_only_when_nothing_else_does() {
+        assert_eq!(protein_of("Salmon Steaks"), Some("Salmon"));
+        assert_eq!(protein_of("Tuna Steak"), Some("Fish"));
+        assert_eq!(protein_of("Lamb Meatballs"), Some("Lamb"));
+        assert_eq!(protein_of("Tofu Steaks"), Some("Tofu"));
+        assert_eq!(protein_of("Flank Steak"), Some("Beef"));
+        assert_eq!(protein_of("Meatballs"), Some("Beef"));
+        assert_eq!(protein_of("Sausage Links"), Some("Pork"));
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn the_animal_wins_over_the_cut(
+            (animal, label) in prop::sample::select(vec![
+                ("Chicken", "Chicken"),
+                ("Turkey", "Turkey"),
+                ("Pork", "Pork"),
+                ("Beef", "Beef"),
+                ("Lamb", "Lamb"),
+                ("Duck", "Duck"),
+                ("Salmon", "Salmon"),
+                ("Cod", "Fish"),
+                ("Trout", "Fish"),
+                ("Swordfish", "Fish"),
+                ("Tuna", "Fish"),
+                ("Tofu", "Tofu"),
+            ]),
+            cut in prop::sample::select(vec![
+                "Steak", "Steaks", "Tenderloin", "Meatballs", "Sausage", "Sausages", "Fillets",
+            ]),
+            before in prop::sample::select(vec!["", "Boneless ", "Wild ", "Italian "]),
+        ) {
+            let name = format!("{before}{animal} {cut}");
+            prop_assert_eq!(protein_of(&name), Some(label), "{}", name);
+        }
+    }
+
+    #[test]
     fn ounce_conversion() {
         assert_eq!(ounces(10.0, "ounce"), Some(10.0));
         assert_eq!(ounces(1.0, "pound"), Some(16.0));
