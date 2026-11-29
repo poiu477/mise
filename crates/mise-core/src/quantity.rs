@@ -268,7 +268,7 @@ impl Quantity {
     /// The amount as a cook measures it, never less: spoons and cups as one standard measure where that is at
     /// most 5% over, else the fewest that come closest ("1 tsp + 1 pinch"); weights up to the next half ounce
     /// (quarter below one), pounds included ("1 lb 2 oz"); counts up to the next half (quarter below one). An
-    /// amount a hair over a measure, by what a source's stored decimals put it over ([`SLACK`]), counts as that
+    /// amount a hair over a measure, by up to the 0.6% a source's stored decimals put it over, counts as that
     /// measure: ⅔ cup stored as 0.67 is ⅔ cup.
     ///
     /// ```
