@@ -829,7 +829,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Change an account (admins only). An admin cannot remove the last admin or turn off their own account. */
+        /**
+         * Change an account (admins only). An admin cannot remove the last admin or turn off their own account, and sets a
+         *     password only from a browser session.
+         */
         patch: operations["update_user"];
         trace?: never;
     };
@@ -1786,7 +1789,10 @@ export interface components {
             household_id?: string | null;
             /** @description Make it an admin, or not. */
             is_admin?: boolean | null;
-            /** @description Set a new password (and sign the account out everywhere). */
+            /**
+             * @description Set a new password (and sign the account out everywhere). Only from a browser session, not with an API
+             *     token.
+             */
             password?: string | null;
         };
         /** @description A version at a serving count: its lines and steps scaled, and whether anything was derived. */
@@ -5644,7 +5650,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Not an admin, or called with a read-only API token or from a kitchen device */
+            /** @description Not an admin; called with a read-only API token or from a kitchen device; or a password set with an API token */
             403: {
                 headers: {
                     [name: string]: unknown;

@@ -7,8 +7,9 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use common::{As, OWNER, OWNER_PASSWORD, TestApp};
+use common::{As, OWNER, OWNER_PASSWORD, Reply, TestApp};
 use serde_json::json;
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn fresh_install_is_locked_until_setup() {
@@ -452,4 +453,245 @@ async fn work_meant_for_another_account_is_refused() {
     );
     // Without the header (scripts, integrations) nothing changes.
     app.json("GET", "/api/v1/me", &cookie, None).await;
+}
+
+/// Seconds in a day.
+const DAY: i64 = 24 * 60 * 60;
+
+/// Moves every session `days` into the past, as if that long had gone by since it started and was last used.
+async fn days_pass(app: &TestApp, days: i32) {
+    sqlx::query(
+        "UPDATE sessions SET created_at = created_at - make_interval(days => $1),
+                             last_seen_at = last_seen_at - make_interval(days => $1),
+                             expires_at = expires_at - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+}
+
+/// The seconds a renewed session cookie tells the browser to keep it, checking it is the same session.
+fn kept_for(reply: &Reply, cookie: &str) -> i64 {
+    let set = reply
+        .cookie("mise_session")
+        .expect("using the session renews its cookie");
+    assert!(set.starts_with(&format!("{cookie};")), "{set}");
+    set.split("; ")
+        .find_map(|a| a.strip_prefix("Max-Age="))
+        .expect("a lasting cookie")
+        .parse()
+        .unwrap()
+}
+
+/// `/me` as the browser with this session cookie.
+async fn me(app: &TestApp, cookie: &str) -> Reply {
+    app.send("GET", "/api/v1/me", As::Cookie(cookie), None)
+        .await
+}
+
+#[tokio::test]
+async fn a_session_lasts_while_it_is_used_up_to_its_limit() {
+    let app = test_app!();
+    let used = app.setup_owner().await;
+    let idle = app.sign_in(OWNER, OWNER_PASSWORD).await;
+
+    // Used on day 29, it lasts 30 days from then, and the browser keeps the cookie that long too.
+    days_pass(&app, 29).await;
+    let reply = me(&app, &used).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let kept = kept_for(&reply, &used);
+    assert!((30 * DAY - 60..=30 * DAY).contains(&kept), "{kept}");
+    // Renewal is written at most hourly, so the next use sets no cookie.
+    assert_eq!(me(&app, &used).await.cookie("mise_session"), None);
+
+    // Day 31: still signed in; the one left unused since day 0 isn't.
+    days_pass(&app, 2).await;
+    assert_eq!(me(&app, &used).await.status, StatusCode::OK);
+    assert_eq!(me(&app, &idle).await.status, StatusCode::UNAUTHORIZED);
+
+    // However often it is used, it ends 90 days after signing in.
+    days_pass(&app, 29).await;
+    assert_eq!(me(&app, &used).await.status, StatusCode::OK, "day 60");
+    days_pass(&app, 29).await;
+    let reply = me(&app, &used).await;
+    assert_eq!(reply.status, StatusCode::OK, "day 89");
+    let kept = kept_for(&reply, &used);
+    assert!((DAY - 60..=DAY).contains(&kept), "a day left: {kept}");
+    days_pass(&app, 2).await;
+    assert_eq!(
+        me(&app, &used).await.status,
+        StatusCode::UNAUTHORIZED,
+        "day 91"
+    );
+}
+
+#[tokio::test]
+async fn signing_out_is_not_undone_by_renewing_the_session() {
+    let app = test_app!();
+    let cookie = app.setup_owner().await;
+    // A day unused, so this request would renew the session's cookie.
+    days_pass(&app, 1).await;
+    let reply = app
+        .send("POST", "/api/v1/auth/logout", As::Cookie(&cookie), None)
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let set: Vec<_> = reply
+        .headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .filter(|c| c.starts_with("mise_session="))
+        .collect();
+    assert_eq!(set.len(), 1, "only the cookie that clears it: {set:?}");
+    assert_eq!(reply.session().as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn only_a_browser_session_sets_a_password() {
+    let app = test_app!();
+    let cookie = app.setup_owner().await;
+    let own = app.json("GET", "/api/v1/me", &cookie, None).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bea = app
+        .json(
+            "POST",
+            "/api/v1/users",
+            &cookie,
+            Some(json!({"username": "bea", "password": "bea's long password"})),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let token = app
+        .json(
+            "POST",
+            "/api/v1/me/tokens",
+            &cookie,
+            Some(json!({"name": "script", "scope": "read_write"})),
+        )
+        .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // An admin's read-write token can't set its own account's password, nor anyone else's.
+    for id in [&own, &bea] {
+        let reply = app
+            .send(
+                "PATCH",
+                &format!("/api/v1/users/{id}"),
+                As::Bearer(&token),
+                Some(json!({"password": "taken over now"})),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    }
+    app.sign_in(OWNER, OWNER_PASSWORD).await;
+    app.sign_in("bea", "bea's long password").await;
+    // It still makes other changes.
+    let reply = app
+        .send(
+            "PATCH",
+            &format!("/api/v1/users/{bea}"),
+            As::Bearer(&token),
+            Some(json!({"is_admin": true})),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    // From a browser, it can.
+    app.json(
+        "PATCH",
+        &format!("/api/v1/users/{bea}"),
+        &cookie,
+        Some(json!({"password": "bea's new password"})),
+    )
+    .await;
+    app.sign_in("bea", "bea's new password").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_sign_ins_sent_at_once_lock_the_account_at_five() {
+    let app = test_app!();
+    app.setup_owner().await;
+    let login = |password: &str| {
+        TestApp::request("POST", "/api/v1/auth/login", As::Nobody)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"username": OWNER, "password": password}).to_string(),
+            ))
+            .unwrap()
+    };
+    let mut attempts = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let (router, req) = (app.router.clone(), login("wrong password"));
+        attempts.spawn(async move { router.oneshot(req).await.unwrap().status() });
+    }
+    let statuses = attempts.join_all().await;
+    let count = |s: StatusCode| statuses.iter().filter(|r| **r == s).count();
+    assert_eq!(
+        (
+            count(StatusCode::UNAUTHORIZED),
+            count(StatusCode::TOO_MANY_REQUESTS)
+        ),
+        (5, 7),
+        "five passwords checked, the rest refused: {statuses:?}"
+    );
+    assert_eq!(
+        app.read(login(OWNER_PASSWORD)).await.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "locked even with the right password"
+    );
+}
+
+#[tokio::test]
+async fn the_right_password_on_a_turned_off_account_still_counts_toward_the_lock() {
+    let app = test_app!();
+    let admin = app.setup_owner().await;
+    let bea = app
+        .json(
+            "POST",
+            "/api/v1/users",
+            &admin,
+            Some(json!({"username": "bea", "password": "bea's long password"})),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.json(
+        "PATCH",
+        &format!("/api/v1/users/{bea}"),
+        &admin,
+        Some(json!({"disabled": true})),
+    )
+    .await;
+    let login = |password: &'static str| {
+        app.send(
+            "POST",
+            "/api/v1/auth/login",
+            As::Nobody,
+            Some(json!({"username": "bea", "password": password})),
+        )
+    };
+    for _ in 0..4 {
+        assert_eq!(
+            login("wrong password").await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        login("bea's long password").await.status,
+        StatusCode::FORBIDDEN,
+        "the fifth attempt, with the right password, is refused as turned off"
+    );
+    assert_eq!(
+        login("bea's long password").await.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "and it counted: the account is locked at five"
+    );
 }

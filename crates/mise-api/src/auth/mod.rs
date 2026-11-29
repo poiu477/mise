@@ -49,7 +49,7 @@ const PUBLIC: &[&str] = &[
     "/auth/oidc/callback",
 ];
 
-/// Sign-in settings (AUTH_MODES, OIDC_*, PUBLIC_BASE_URL, SESSION_DAYS).
+/// Sign-in settings (AUTH_MODES, OIDC_*, PUBLIC_BASE_URL, SESSION_DAYS, SESSION_MAX_DAYS).
 pub struct AuthConfig {
     /// Username and password sign-in.
     pub local: bool,
@@ -57,8 +57,10 @@ pub struct AuthConfig {
     pub oidc: Option<oidc::OidcConfig>,
     /// Where the install is reached from outside (behind a reverse proxy); unset on a home-network install.
     pub public_base_url: Option<Url>,
-    /// How long a sign-in lasts (SESSION_DAYS, default 30).
+    /// How long a sign-in lasts from its last use (SESSION_DAYS, default 30).
     pub session_days: i64,
+    /// How long a sign-in lasts at most, however often it is used (SESSION_MAX_DAYS, default 90).
+    pub session_max_days: i64,
 }
 
 impl AuthConfig {
@@ -89,16 +91,19 @@ impl AuthConfig {
         } else {
             None
         };
-        let session_days = std::env::var("SESSION_DAYS")
-            .ok()
-            .and_then(|d| d.parse().ok())
-            .filter(|d| *d > 0)
-            .unwrap_or(30);
+        let days = |k: &str, default: i64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|d| d.parse().ok())
+                .filter(|d| (1..=3650).contains(d))
+                .unwrap_or(default)
+        };
         Ok(AuthConfig {
             local: modes.iter().any(|m| m == "local"),
             oidc,
             public_base_url,
-            session_days,
+            session_days: days("SESSION_DAYS", 30),
+            session_max_days: days("SESSION_MAX_DAYS", 90),
         })
     }
 
@@ -172,7 +177,8 @@ impl CurrentUser {
     }
 }
 
-/// The password's Argon2id hash, as stored.
+/// The password's Argon2id hash, as stored. Takes tens of milliseconds of CPU: in a request, use
+/// `hash_password_blocking`.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     Argon2::default()
         .hash_password(password.as_bytes())
@@ -201,6 +207,24 @@ pub fn check_password(password: &str, hash: Option<&str>) -> bool {
             false
         }
     }
+}
+
+/// `hash_password` on a blocking thread, so hashing doesn't hold up the requests sharing the runtime's thread.
+pub async fn hash_password_blocking(password: String) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?
+        .map_err(ApiError::Internal)
+}
+
+/// `check_password` on a blocking thread, as `hash_password_blocking`.
+pub async fn check_password_blocking(
+    password: String,
+    hash: Option<String>,
+) -> Result<bool, ApiError> {
+    tokio::task::spawn_blocking(move || check_password(&password, hash.as_deref()))
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))
 }
 
 /// Password rules: long enough to resist guessing, short enough to hash quickly.
@@ -246,34 +270,45 @@ pub fn secret_hash(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-/// Starts a session for `user` lasting `days`, clearing ended ones; answers with the secret for its cookie.
+/// Starts a session for `user`, clearing ended ones; answers with its cookie. It lasts `SESSION_DAYS` from its last
+/// use, and `SESSION_MAX_DAYS` at most.
 pub async fn create_session(
     pool: &PgPool,
     user: Uuid,
     user_agent: Option<&str>,
-    days: i64,
-) -> Result<String, ApiError> {
+    config: &AuthConfig,
+) -> Result<Cookie<'static>, ApiError> {
     let token = new_secret();
     let agent: Option<String> = user_agent.map(|u| u.chars().take(200).collect());
-    queries::add_session(
+    let ends = queries::add_session(
         pool,
         &secret_hash(&token),
         user,
-        days as i32,
+        lifetime(config),
         agent.as_deref(),
     )
     .await?;
-    Ok(token)
+    Ok(session_cookie(token, ends, config))
 }
 
-/// The session cookie: HttpOnly, SameSite=Lax, Secure when the install is served over HTTPS.
-pub fn session_cookie(token: String, config: &AuthConfig) -> Cookie<'static> {
+/// A session's lifetimes in days, as its queries take them: from its last use, and at most.
+fn lifetime(config: &AuthConfig) -> queries::Lifetime {
+    queries::Lifetime {
+        days: config.session_days as i32,
+        max_days: config.session_max_days as i32,
+    }
+}
+
+/// The session cookie, kept by the browser until the session `ends`: HttpOnly, SameSite=Lax, Secure when the
+/// install is served over HTTPS.
+pub fn session_cookie(token: String, ends: OffsetDateTime, config: &AuthConfig) -> Cookie<'static> {
+    let left = (ends - OffsetDateTime::now_utc()).max(time::Duration::ZERO);
     Cookie::build((SESSION_COOKIE, token))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(config.secure_cookies())
-        .max_age(time::Duration::days(config.session_days))
+        .max_age(time::Duration::seconds(left.whole_seconds()))
         .build()
 }
 
@@ -289,8 +324,9 @@ pub fn removal_cookie(config: &AuthConfig) -> Cookie<'static> {
     c
 }
 
-/// Counts failed sign-ins per username; after five, the account is locked for a while, doubling each time
-/// (30 seconds up to 15 minutes). A success clears the count.
+/// Counts password sign-ins per username; after five that fail, the account is locked for a while, doubling each
+/// time (30 seconds up to 15 minutes). Each attempt is counted before its password is checked, so attempts sent at
+/// once can't all slip in before the first one fails. A success clears the count.
 #[derive(Default)]
 pub struct LoginLimiter {
     failures: Mutex<HashMap<String, (u32, Instant)>>,
@@ -300,23 +336,13 @@ const FREE_ATTEMPTS: u32 = 5;
 const MAX_LOCK: Duration = Duration::from_secs(15 * 60);
 
 impl LoginLimiter {
-    /// Seconds until `key` may try again, if it is locked.
-    pub fn locked_for(&self, key: &str) -> Option<u64> {
-        let map = self.failures.lock().unwrap();
-        let (n, at) = map.get(key)?;
-        if *n < FREE_ATTEMPTS {
-            return None;
-        }
-        let lock = Duration::from_secs(30)
-            .saturating_mul(1 << (n - FREE_ATTEMPTS).min(10))
-            .min(MAX_LOCK);
-        let left = lock.checked_sub(at.elapsed())?;
-        Some(left.as_secs().max(1))
-    }
-
-    /// Counts a failed sign-in for `key` (a username).
-    pub fn failed(&self, key: &str) {
+    /// Counts an attempt to sign in as `key` (a username), unless it is locked: then answers with the seconds until
+    /// it may try again. The attempt counts as failed until `succeeded` says otherwise.
+    pub fn attempt(&self, key: &str) -> Result<(), u64> {
         let mut map = self.failures.lock().unwrap();
+        if let Some(wait) = map.get(key).and_then(|(n, at)| locked_for(*n, *at)) {
+            return Err(wait);
+        }
         // Forget old entries so the map cannot grow without bound.
         if map.len() > 10_000 {
             map.retain(|_, (_, at)| at.elapsed() < MAX_LOCK);
@@ -324,6 +350,7 @@ impl LoginLimiter {
         let e = map.entry(key.to_string()).or_insert((0, Instant::now()));
         e.0 += 1;
         e.1 = Instant::now();
+        Ok(())
     }
 
     /// Clears `key`'s failures after a sign-in that worked.
@@ -332,26 +359,44 @@ impl LoginLimiter {
     }
 }
 
+/// Seconds until a username with `n` failures, the last at `at`, may try again, if it is locked.
+fn locked_for(n: u32, at: Instant) -> Option<u64> {
+    if n < FREE_ATTEMPTS {
+        return None;
+    }
+    let lock = Duration::from_secs(30)
+        .saturating_mul(1 << (n - FREE_ATTEMPTS).min(10))
+        .min(MAX_LOCK);
+    let left = lock.checked_sub(at.elapsed())?;
+    Some(left.as_secs().max(1))
+}
+
+/// The account a session cookie signs in, and when the session now ends if this use renewed it. A session ends
+/// `SESSION_DAYS` after its last use; each use moves that on, written at most hourly, up to `SESSION_MAX_DAYS` after
+/// signing in.
 async fn from_session(
     pool: &PgPool,
     token: &str,
-    days: i64,
-) -> Result<Option<CurrentUser>, ApiError> {
+    config: &AuthConfig,
+) -> Result<Option<(CurrentUser, Option<OffsetDateTime>)>, ApiError> {
     let hash = secret_hash(token);
-    let Some((user, seen)) = queries::session(pool, &hash).await? else {
+    let Some((user, seen)) = queries::session(pool, &hash, config.session_max_days as i32).await?
+    else {
         return Ok(None);
     };
-    // Sliding expiry, written at most hourly.
-    if OffsetDateTime::now_utc() - seen > time::Duration::hours(1) {
-        queries::renew_session(pool, &hash, days as i32).await?;
-    }
-    Ok(Some(CurrentUser {
+    let renewed = if OffsetDateTime::now_utc() - seen > time::Duration::hours(1) {
+        queries::renew_session(pool, &hash, lifetime(config)).await?
+    } else {
+        None
+    };
+    let user = CurrentUser {
         id: user.id,
         username: user.username,
         is_admin: user.is_admin,
         household_id: user.household_id,
         via: Via::Session,
-    }))
+    };
+    Ok(Some((user, renewed)))
 }
 
 async fn from_token(pool: &PgPool, token: &str) -> Result<Option<CurrentUser>, ApiError> {
@@ -395,7 +440,8 @@ pub async fn require_auth(
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(str::trim)
         .map(str::to_string);
-    // The kitchen cookie to set again on the way out, renewing its lifetime, when this request renewed its use.
+    // The session or kitchen cookie to set again on the way out, renewing its lifetime, when this request renewed
+    // its use.
     let mut renew = None;
     let user = match (bearer, jar.get(SESSION_COOKIE)) {
         (Some(t), _) => match t.strip_prefix(TOKEN_PREFIX) {
@@ -404,13 +450,23 @@ pub async fn require_auth(
         },
         (None, session) => {
             let user = match session {
-                Some(c) => from_session(&s.pool, c.value(), s.auth.config.session_days).await,
+                Some(c) => match from_session(&s.pool, c.value(), &s.auth.config).await {
+                    Ok(Some((u, renewed))) => {
+                        renew = renewed.map(|ends| {
+                            session_cookie(c.value().to_string(), ends, &s.auth.config)
+                        });
+                        Ok(Some(u))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                },
                 None => Ok(None),
             };
             match (user, jar.get(kitchen::COOKIE)) {
                 (Ok(None), Some(c)) => match kitchen::from_cookie(&s.pool, c.value()).await {
                     Ok(Some((u, renewed))) => {
-                        renew = renewed.then(|| c.value().to_string());
+                        renew =
+                            renewed.then(|| kitchen::cookie(c.value().to_string(), &s.auth.config));
                         Ok(Some(u))
                     }
                     Ok(None) => Ok(None),
@@ -441,9 +497,16 @@ pub async fn require_auth(
     }
     req.extensions_mut().insert(user);
     let mut res = next.run(req).await;
+    // Signing out, or in again, sets the cookie itself; renewing it after that would undo it.
+    let sets_it = |name: &str| {
+        res.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|h| h.as_bytes().starts_with(format!("{name}=").as_bytes()))
+    };
     if let Some(cookie) = renew
-        .map(|secret| kitchen::cookie(secret, &s.auth.config).to_string())
-        .and_then(|c| HeaderValue::from_str(&c).ok())
+        .filter(|c| !sets_it(c.name()))
+        .and_then(|c| HeaderValue::from_str(&c.to_string()).ok())
     {
         res.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -474,15 +537,13 @@ mod tests {
     #[test]
     fn limiter_locks_after_five_failures() {
         let l = LoginLimiter::default();
-        for _ in 0..4 {
-            l.failed("paul");
+        for _ in 0..5 {
+            assert_eq!(l.attempt("paul"), Ok(()));
         }
-        assert_eq!(l.locked_for("paul"), None);
-        l.failed("paul");
-        assert!(l.locked_for("paul").is_some_and(|s| s <= 30));
-        assert_eq!(l.locked_for("someone-else"), None);
+        assert!(l.attempt("paul").is_err_and(|s| s <= 30));
+        assert_eq!(l.attempt("someone-else"), Ok(()));
         l.succeeded("paul");
-        assert_eq!(l.locked_for("paul"), None);
+        assert_eq!(l.attempt("paul"), Ok(()));
     }
 
     #[test]
