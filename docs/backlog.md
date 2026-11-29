@@ -17,18 +17,6 @@ status.md if it changed either.
 
 ## Ready
 
-### T42 · Missing indexes and a unique dish address
-
-From the code review. One migration:
-
-- A unique constraint on `dishes.slug` (grouping keeps them unique today, but nothing in the database does).
-- Indexes on the foreign keys deletes and lookups walk with none today: `plan_entries.variant_id` and the others a
-  query of `pg_constraint` against `pg_index` lists.
-- **Touches:** a new migration, `docs/architecture.md`.
-- **Needs:** nothing in flight that adds a migration with the same number.
-- **Done when:** a test asserts every foreign key column (from `pg_constraint`) has an index that starts with it, and
-  inserting a second dish with a taken slug fails.
-
 ### T43 · Merging foods keeps what households chose
 
 From the code review. A food merge and `mise match-foods --reset` silently cascade-delete households' pantry staples and
