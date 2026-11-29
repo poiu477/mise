@@ -188,6 +188,8 @@ async fn the_export_brings_a_kept_pair_back() {
         .filter(|op| op["op"] == "distinct")
         .collect();
     assert_eq!(ops.len(), 1, "{ops:#?}");
-    // Both names as the pairing keys them, so the answer holds however the pair is spelled next time.
-    assert_eq!(ops[0]["op"], "distinct");
+    // Each name under its own `singular_key`, not the `duplicate_key` the two share: "Red Onions" comes back as
+    // "red onion", so a later "Red Onion" is still told apart, but a respelling in other words is a new pair.
+    assert_eq!(ops[0]["a"], "red onion", "{ops:#?}");
+    assert_eq!(ops[0]["b"], "red onion diced", "{ops:#?}");
 }

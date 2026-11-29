@@ -3,9 +3,10 @@
 -- database rebuilt from the same recipes makes them afresh with new ids, so ids would lose the answer. This is how
 -- dish decisions keep a pair "kept apart" (by source record, not row id).
 CREATE TABLE food_distinctions (
-    -- Both names as `food_names::duplicate_key` writes them: every word folded to its singular, the words that only
-    -- say how the food was prepared dropped, the rest sorted. So the answer holds however the pair is spelled next
-    -- time ("Red Onion, Diced" and "Diced Red Onions" are one key).
+    -- Each name as `food_names::singular_key` writes it (the last word folded to its singular), not by
+    -- `duplicate_key`, which both sides of a near-duplicate pair share by definition. So "Red Onions" coming back as
+    -- "Red Onion" is still told apart, but a respelling that changes the words or their order ("Diced Red Onions"
+    -- for "Red Onion, Diced") is a new pair and is asked about again.
     a_name text NOT NULL CHECK (a_name <> ''),
     b_name text NOT NULL CHECK (b_name <> ''),
     -- Who said so: "user", or "claude" when decided on their behalf.
