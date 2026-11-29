@@ -182,10 +182,46 @@ struct Food {
     created: bool,
 }
 
-/// Undo a previous matching run: unlink ingredient lines and delete the foods, links and open review items it
-/// created. Knowledge foods and anything a person created or edited (origin `user`) are kept.
-pub async fn reset_matching(pool: &PgPool) -> Result<()> {
+/// Undo a previous matching run and match again from scratch, in one transaction: unlink the ingredient lines and
+/// delete the foods, links and open review items matching created, then match every line as [`match_foods`] does.
+/// Knowledge foods and anything a person created or edited (origin `user`) are kept. Says what the new run did.
+///
+/// What households chose for a food matching made (a pantry staple, a weight unit, a list's ticks) moves to the
+/// food its lines match again, the one most of them match on a split, or else the food its name now names. A
+/// household's choice already on that food stands, and where two of its ticks land on one food in one week, the
+/// one not ticked wins, so nothing is left unbought.
+pub async fn reset_matching(pool: &PgPool) -> Result<MatchStats> {
     let mut tx = pool.begin().await?;
+    // What to carry over, set aside before the foods go: each matched food's lines, its name's key, and what
+    // households chose for it. Dropped with the transaction.
+    let names: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM foods WHERE origin = 'matched'")
+            .fetch_all(&mut *tx)
+            .await?;
+    let (ids, keys): (Vec<Uuid>, Vec<String>) = names
+        .into_iter()
+        .map(|(id, name)| (id, singular_key(&name)))
+        .unzip();
+    for sql in [
+        "CREATE TEMP TABLE reset_foods (food_id uuid PRIMARY KEY, name_key text NOT NULL) ON COMMIT DROP",
+        "CREATE TEMP TABLE reset_lines ON COMMIT DROP AS
+         SELECT il.id AS line_id, il.food_id FROM ingredient_lines il JOIN foods f ON f.id = il.food_id WHERE f.origin = 'matched'",
+        "CREATE TEMP TABLE reset_staples ON COMMIT DROP AS
+         SELECT p.household_id, p.food_id FROM pantry_staples p JOIN foods f ON f.id = p.food_id WHERE f.origin = 'matched'",
+        "CREATE TEMP TABLE reset_units ON COMMIT DROP AS
+         SELECT u.household_id, u.food_id, u.weight_unit FROM food_weight_units u JOIN foods f ON f.id = u.food_id WHERE f.origin = 'matched'",
+        "CREATE TEMP TABLE reset_marks ON COMMIT DROP AS
+         SELECT m.household_id, m.week, f.id AS food_id, m.checked, m.hidden
+         FROM shopping_marks m JOIN foods f ON f.id::text = m.item_key WHERE f.origin = 'matched'",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO reset_foods SELECT * FROM UNNEST($1::uuid[], $2::text[])")
+        .bind(&ids)
+        .bind(&keys)
+        .execute(&mut *tx)
+        .await?;
+
     // Only lines pointing at matched foods are unlinked; lines a person pointed elsewhere stay.
     sqlx::query(
         "UPDATE ingredient_lines il SET food_id = NULL FROM foods f WHERE f.id = il.food_id AND f.origin = 'matched'",
@@ -213,8 +249,40 @@ pub async fn reset_matching(pool: &PgPool) -> Result<()> {
     sqlx::query("DELETE FROM foods WHERE origin = 'matched'")
         .execute(&mut *tx)
         .await?;
+
+    let stats = match_foods_in(&mut tx).await?;
+
+    // Each old food's heir: the food most of its lines match now (the first by id on a tie), or, with no line left
+    // to follow, the food its name now names.
+    for sql in [
+        "CREATE TEMP TABLE reset_heirs ON COMMIT DROP AS
+         SELECT DISTINCT ON (r.food_id) r.food_id, il.food_id AS heir
+         FROM reset_lines r JOIN ingredient_lines il ON il.id = r.line_id
+         WHERE il.food_id IS NOT NULL
+         GROUP BY r.food_id, il.food_id
+         ORDER BY r.food_id, count(*) DESC, il.food_id",
+        "INSERT INTO reset_heirs
+         SELECT r.food_id, (SELECT a.food_id FROM food_aliases a WHERE a.alias = r.name_key ORDER BY a.food_id LIMIT 1)
+         FROM reset_foods r WHERE NOT EXISTS (SELECT 1 FROM reset_heirs h WHERE h.food_id = r.food_id)",
+        "DELETE FROM reset_heirs WHERE heir IS NULL",
+        "INSERT INTO pantry_staples (household_id, food_id)
+         SELECT s.household_id, h.heir FROM reset_staples s JOIN reset_heirs h USING (food_id) ON CONFLICT DO NOTHING",
+        "INSERT INTO food_weight_units (household_id, food_id, weight_unit)
+         SELECT u.household_id, h.heir, u.weight_unit FROM reset_units u JOIN reset_heirs h USING (food_id)
+         ORDER BY u.household_id, h.heir, u.weight_unit ON CONFLICT DO NOTHING",
+        // The old ids are gone for good (new foods get new ids), so their marks go once carried over.
+        "DELETE FROM shopping_marks m USING reset_foods r WHERE m.item_key = r.food_id::text",
+        "INSERT INTO shopping_marks (household_id, week, item_key, checked, hidden)
+         SELECT m.household_id, m.week, h.heir::text, m.checked, m.hidden FROM reset_marks m JOIN reset_heirs h USING (food_id)
+         ORDER BY m.household_id, m.week, h.heir, m.checked, m.hidden ON CONFLICT DO NOTHING",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut *tx)
+            .await
+            .context("carrying households' choices over")?;
+    }
     tx.commit().await?;
-    Ok(())
+    Ok(stats)
 }
 
 /// Match every unmatched ingredient line to a food, creating foods as needed, then propose tree links for

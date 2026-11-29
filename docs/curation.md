@@ -2,7 +2,8 @@
 
 `mise food apply <file>` runs a JSON array of edits in one transaction (all or nothing). The same edits are
 available one at a time as `mise food <command>`. Every food an edit touches becomes yours (`origin = user`), so
-re-running matching (`mise match-foods --reset`) keeps it. Keep your curation file next to your seed data so a
+re-running matching (`mise match-foods --reset`) keeps it. A reset makes the other foods afresh, and moves what
+households chose for each (pantry staples, weight units, list ticks) to the food its lines match again. Keep your curation file next to your seed data so a
 rebuilt database can be brought back to the same state.
 
 | Op | Fields | Effect |
@@ -13,7 +14,7 @@ rebuilt database can be brought back to the same state.
 | `unparent` | `food` | Make `food` top-level |
 | `alias` | `food`, `alias` | Another name for the same food |
 | `unrelate` | `food`, `other` | Remove a related link |
-| `merge` | `from`, `into` | Same food: move lines, aliases, children, related links and facts to `into`; repeating it is harmless |
+| `merge` | `from`, `into` | Same food: move lines, aliases, children, related links, facts and households' choices (pantry staples, weight units, list ticks; a household's own choice for `into` stands) to `into`; repeating it is harmless |
 | `set` | `food`, `key`, `value` | A property, e.g. `default_flexibility`: `strict` |
 | `brand` | `name` | A brand matching strips from ingredient names: `{"op": "brand", "name": "Old Bay"}` |
 | `unbrand` | `name` | No longer a brand; matching leaves the word in names |

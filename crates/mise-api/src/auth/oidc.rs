@@ -3,7 +3,8 @@
 //! returning person is found by their provider identity, else linked to an account with the same verified email
 //! (never an admin's), else given a new account when the install lets anyone in (OIDC_OPEN_SIGNUP) or they are in
 //! OIDC_ALLOWED_GROUP. With OIDC_ALLOWED_GROUP set, only its members (and OIDC_ADMIN_GROUP's) sign in at all.
-//! Membership of OIDC_ADMIN_GROUP makes them admin.
+//! Membership of OIDC_ADMIN_GROUP makes them admin. The provider's signing keys are fetched again when an ID token
+//! names one mise doesn't have, so a provider that rotates its key keeps signing people in.
 
 use anyhow::{Context, anyhow};
 use axum::{
@@ -14,14 +15,17 @@ use axum::{
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::Engine;
 use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata,
+    CoreAuthenticationFlow, CoreClient, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata,
 };
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope,
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, JsonWebKey as _, Nonce,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
 };
 use serde::Deserialize;
-use tokio::sync::OnceCell;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use super::{queries, secret_hash};
@@ -86,11 +90,17 @@ impl OidcConfig {
     }
 }
 
-/// The provider's metadata, discovered on first use and kept.
+/// The provider's metadata, discovered on first use and kept, with its signing keys fetched again when they change.
 #[derive(Default)]
 pub struct Provider {
-    metadata: OnceCell<CoreProviderMetadata>,
+    metadata: RwLock<Option<Arc<CoreProviderMetadata>>>,
+    /// When the keys were last fetched again, so a run of tokens naming unknown keys can't make mise fetch them
+    /// for every one.
+    refetched: Mutex<Option<Instant>>,
 }
+
+/// How often, at most, the signing keys are fetched again.
+const REFETCH_AFTER: Duration = Duration::from_secs(30);
 
 fn http() -> anyhow::Result<openidconnect::reqwest::Client> {
     openidconnect::reqwest::ClientBuilder::new()
@@ -120,19 +130,62 @@ fn redirect_url(s: &AppState, headers: &HeaderMap) -> anyhow::Result<RedirectUrl
     Ok(RedirectUrl::new(format!("{base}/api/auth/oidc/callback"))?)
 }
 
-async fn metadata<'a>(
-    s: &'a AppState,
-    cfg: &OidcConfig,
-) -> anyhow::Result<&'a CoreProviderMetadata> {
-    s.auth
-        .oidc
-        .metadata
-        .get_or_try_init(|| async {
-            CoreProviderMetadata::discover_async(cfg.issuer.clone(), &http()?)
-                .await
-                .context("discovering the OIDC provider")
-        })
+async fn metadata(s: &AppState, cfg: &OidcConfig) -> anyhow::Result<Arc<CoreProviderMetadata>> {
+    if let Some(m) = s.auth.oidc.metadata.read().await.as_ref() {
+        return Ok(m.clone());
+    }
+    let mut kept = s.auth.oidc.metadata.write().await;
+    // Another request may have discovered it while this one waited.
+    if let Some(m) = kept.as_ref() {
+        return Ok(m.clone());
+    }
+    let m = CoreProviderMetadata::discover_async(cfg.issuer.clone(), &http()?)
         .await
+        .context("discovering the OIDC provider")?;
+    let m = Arc::new(m);
+    *kept = Some(m.clone());
+    Ok(m)
+}
+
+/// The metadata to verify an ID token signed with key `kid` against: `meta` when it has that key, else the same
+/// with the provider's signing keys fetched again (at most every `REFETCH_AFTER`), as after the provider rotates
+/// its key.
+async fn with_key(
+    s: &AppState,
+    meta: Arc<CoreProviderMetadata>,
+    kid: &str,
+) -> anyhow::Result<Arc<CoreProviderMetadata>> {
+    let has = |m: &CoreProviderMetadata| {
+        m.jwks()
+            .keys()
+            .iter()
+            .any(|k| k.key_id().is_some_and(|id| id.as_str() == kid))
+    };
+    if has(&meta) {
+        return Ok(meta);
+    }
+    let mut kept = s.auth.oidc.metadata.write().await;
+    // Another request may have fetched them while this one waited.
+    if let Some(m) = kept.as_ref().filter(|m| has(m)) {
+        return Ok(m.clone());
+    }
+    {
+        let mut last = s.auth.oidc.refetched.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < REFETCH_AFTER) {
+            return Ok(meta);
+        }
+        *last = Some(Instant::now());
+    }
+    tracing::info!(
+        kid,
+        "an ID token names a key mise doesn't have; fetching the provider's keys again"
+    );
+    let keys = CoreJsonWebKeySet::fetch_async(meta.jwks_uri(), &http()?)
+        .await
+        .context("fetching the OIDC provider's signing keys")?;
+    let fresh = Arc::new((*meta).clone().set_jwks(keys));
+    *kept = Some(fresh.clone());
+    Ok(fresh)
 }
 
 /// Where to go once signed in.
@@ -227,7 +280,7 @@ async fn start_inner(
         .ok_or_else(|| anyhow!("single sign-on is not configured"))?;
     let meta = metadata(s, cfg).await?;
     let client = CoreClient::from_provider_metadata(
-        meta.clone(),
+        (*meta).clone(),
         ClientId::new(cfg.client_id.clone()),
         cfg.client_secret.clone().map(ClientSecret::new),
     )
@@ -292,15 +345,11 @@ pub async fn callback(
                 &s.pool,
                 user,
                 super::routes::user_agent(&headers),
-                s.auth.config.session_days,
+                &s.auth.config,
             )
             .await
             {
-                Ok(token) => (
-                    jar.add(super::session_cookie(token, &s.auth.config)),
-                    Redirect::to(&return_to),
-                )
-                    .into_response(),
+                Ok(cookie) => (jar.add(cookie), Redirect::to(&return_to)).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -347,7 +396,7 @@ async fn callback_inner(
 
     let meta = metadata(s, cfg).await?;
     let client = CoreClient::from_provider_metadata(
-        meta.clone(),
+        (*meta).clone(),
         ClientId::new(cfg.client_id.clone()),
         cfg.client_secret.clone().map(ClientSecret::new),
     )
@@ -374,7 +423,17 @@ async fn callback_inner(
     if cfg.client_secret.is_some() {
         algs.push(CoreJwsSigningAlgorithm::HmacSha256);
     }
-    let verifier = client.id_token_verifier().set_allowed_algs(algs);
+    // A client keeps its own copy of the keys, so the token is checked by one made with the keys it needs.
+    let meta = match key_id(&id_token.to_string()) {
+        Some(kid) => with_key(s, meta, &kid).await?,
+        None => meta,
+    };
+    let checker = CoreClient::from_provider_metadata(
+        (*meta).clone(),
+        ClientId::new(cfg.client_id.clone()),
+        cfg.client_secret.clone().map(ClientSecret::new),
+    );
+    let verifier = checker.id_token_verifier().set_allowed_algs(algs);
     let claims = id_token
         .claims(&verifier, &Nonce::new(nonce))
         .context("verifying the ID token")?;
@@ -430,16 +489,22 @@ async fn callback_inner(
     Ok(Outcome::SignedIn { user, return_to })
 }
 
+/// Part `n` of a JWT (0 the header, 1 the claims) as JSON, if it reads as JSON.
+fn jwt_part(jwt: &str, n: usize) -> Option<serde_json::Value> {
+    let part = jwt.split('.').nth(n)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The id of the key a JWT says it is signed with (its header's `kid`), if it names one.
+fn key_id(jwt: &str) -> Option<String> {
+    jwt_part(jwt, 0)?.get("kid")?.as_str().map(str::to_string)
+}
+
 fn groups_claim(jwt: &str) -> Vec<String> {
-    let Some(payload) = jwt.split('.').nth(1) else {
-        return vec![];
-    };
-    let Ok(bytes) =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))
-    else {
-        return vec![];
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Some(v) = jwt_part(jwt, 1) else {
         return vec![];
     };
     match v.get("groups") {
@@ -596,5 +661,15 @@ mod tests {
             vec!["cooks", "mise-admins"]
         );
         assert!(groups_claim("garbage").is_empty());
+    }
+
+    #[test]
+    fn reads_the_key_id() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"RS256","kid":"rsa-2"}"#);
+        assert_eq!(key_id(&format!("{header}.e30.s")).as_deref(), Some("rsa-2"));
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        assert_eq!(key_id(&format!("{header}.e30.s")), None);
+        assert_eq!(key_id("garbage"), None);
     }
 }

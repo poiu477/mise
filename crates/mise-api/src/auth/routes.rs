@@ -131,7 +131,7 @@ pub async fn setup(
 ) -> ApiResult<(CookieJar, Json<Me>)> {
     let username = super::validate_username(&r.username)?;
     super::validate_password(&r.password)?;
-    let hash = super::hash_password(&r.password)?;
+    let hash = super::hash_password_blocking(r.password).await?;
     let mut tx = s.pool.begin().await?;
     queries::lock_accounts(&mut *tx, SETUP_LOCK).await?;
     let users = queries::count_users(&mut *tx).await?;
@@ -157,17 +157,8 @@ pub async fn setup(
     queries::add_account(&mut *tx, account).await?;
     tx.commit().await?;
     tracing::info!(%username, "first account created");
-    let token = super::create_session(
-        &s.pool,
-        id,
-        user_agent(&headers),
-        s.auth.config.session_days,
-    )
-    .await?;
-    Ok((
-        jar.add(super::session_cookie(token, &s.auth.config)),
-        Json(load_me(&s.pool, id).await?),
-    ))
+    let cookie = super::create_session(&s.pool, id, user_agent(&headers), &s.auth.config).await?;
+    Ok((jar.add(cookie), Json(load_me(&s.pool, id).await?)))
 }
 
 /// A password sign-in.
@@ -203,34 +194,23 @@ pub async fn login(
         ));
     }
     let key = r.username.trim().to_lowercase();
-    if let Some(wait) = s.auth.limiter.locked_for(&key) {
-        return Err(ApiError::TooManyRequests(wait));
-    }
+    s.auth
+        .limiter
+        .attempt(&key)
+        .map_err(ApiError::TooManyRequests)?;
     let row = queries::login(&s.pool, &key).await?;
-    let password = r.password;
     let hash = row.as_ref().and_then(|r| r.password_hash.clone());
-    let ok = tokio::task::spawn_blocking(move || super::check_password(&password, hash.as_deref()))
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
+    let ok = super::check_password_blocking(r.password, hash).await?;
     let Some(queries::LoginRow { id, disabled, .. }) = row.filter(|_| ok) else {
-        s.auth.limiter.failed(&key);
         return Err(ApiError::BadCredentials);
     };
+    // A turned-off account's sign-in stays counted, as a failed one is.
     if disabled {
         return Err(ApiError::Forbidden("this account is turned off".into()));
     }
     s.auth.limiter.succeeded(&key);
-    let token = super::create_session(
-        &s.pool,
-        id,
-        user_agent(&headers),
-        s.auth.config.session_days,
-    )
-    .await?;
-    Ok((
-        jar.add(super::session_cookie(token, &s.auth.config)),
-        Json(load_me(&s.pool, id).await?),
-    ))
+    let cookie = super::create_session(&s.pool, id, user_agent(&headers), &s.auth.config).await?;
+    Ok((jar.add(cookie), Json(load_me(&s.pool, id).await?)))
 }
 
 /// Sign out of this browser.
@@ -299,19 +279,13 @@ pub async fn change_password(
     session_only(&u)?;
     super::validate_password(&r.new)?;
     let current = queries::password_hash(&s.pool, u.id).await?;
-    if let Some(hash) = current {
+    if current.is_some() {
         let given = r.current.unwrap_or_default();
-        let ok = tokio::task::spawn_blocking(move || super::verify_password(&given, &hash))
-            .await
-            .map_err(|e| ApiError::Internal(e.into()))?;
-        if !ok {
+        if !super::check_password_blocking(given, current).await? {
             return Err(ApiError::BadRequest("the current password is wrong".into()));
         }
     }
-    let new = r.new;
-    let hash = tokio::task::spawn_blocking(move || super::hash_password(&new))
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))??;
+    let hash = super::hash_password_blocking(r.new).await?;
     queries::set_password_hash(&s.pool, u.id, &hash).await?;
     let keep = jar
         .get(SESSION_COOKIE)
@@ -541,10 +515,10 @@ pub async fn create_user(
 /// Shared by the API and `mise user add`.
 pub async fn add_user(pool: &sqlx::PgPool, r: NewUser) -> ApiResult<Uuid> {
     let username = super::validate_username(&r.username)?;
-    let hash = match &r.password {
+    let hash = match r.password {
         Some(p) => {
-            super::validate_password(p)?;
-            Some(super::hash_password(p)?)
+            super::validate_password(&p)?;
+            Some(super::hash_password_blocking(p).await?)
         }
         None => None,
     };
@@ -596,16 +570,18 @@ pub struct UserUpdate {
     pub disabled: Option<bool>,
     /// Move it to this household.
     pub household_id: Option<Uuid>,
-    /// Set a new password (and sign the account out everywhere).
+    /// Set a new password (and sign the account out everywhere). Only from a browser session, not with an API
+    /// token.
     pub password: Option<String>,
 }
 
-/// Change an account (admins only). An admin cannot remove the last admin or turn off their own account.
+/// Change an account (admins only). An admin cannot remove the last admin or turn off their own account, and sets a
+/// password only from a browser session.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", operation_id = "update_user", tag = "admin", params(("id" = Uuid, Path)), request_body = UserUpdate,
     responses(
         (status = 200, description = "The updated account", body = Me),
         (status = 400, description = "The id isn't a UUID; the change would turn off your own account or leave no admin; the household doesn't exist; the password is too short or too long; or the body isn't JSON of the right shape", body = crate::error::ErrorBody),
-        (status = 403, description = "Not an admin, or called with a read-only API token or from a kitchen device", body = crate::error::ErrorBody),
+        (status = 403, description = "Not an admin; called with a read-only API token or from a kitchen device; or a password set with an API token", body = crate::error::ErrorBody),
         (status = 404, description = "No such account", body = crate::error::ErrorBody),
         crate::error::SignedIn,
         crate::error::TooLarge
@@ -618,6 +594,15 @@ pub async fn update_user(
     JsonBody(r): JsonBody<UserUpdate>,
 ) -> ApiResult<Json<Me>> {
     u.require_admin()?;
+    // A token that could set a password could take over the account it belongs to, or any other.
+    let hash = match r.password {
+        Some(p) => {
+            session_only(&u)?;
+            super::validate_password(&p)?;
+            Some(super::hash_password_blocking(p).await?)
+        }
+        None => None,
+    };
     let mut tx = s.pool.begin().await?;
     queries::lock_accounts(&mut *tx, ADMINS_LOCK).await?;
     let queries::RoleRow { is_admin, disabled } = queries::role(&mut *tx, id)
@@ -644,13 +629,6 @@ pub async fn update_user(
             return Err(ApiError::BadRequest("no such household".into()));
         }
     }
-    let hash = match &r.password {
-        Some(p) => {
-            super::validate_password(p)?;
-            Some(super::hash_password(p)?)
-        }
-        None => None,
-    };
     queries::update_account(
         &mut *tx,
         id,

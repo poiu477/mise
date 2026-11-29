@@ -17,18 +17,6 @@ status.md if it changed either.
 
 ## Ready
 
-### T43 · Merging foods keeps what households chose
-
-From the code review. A food merge and `mise match-foods --reset` silently cascade-delete households' pantry staples and
-per-food weight units, and leave shopping ticks naming a food that is gone.
-
-- Move pantry staples, weight-unit choices and shopping marks to the food merged into (keeping the household's choice
-  when both had one), and keep them through a reset by moving them to the food the same name matches again.
-- **Touches:** `crates/mise-ingest/src/curate.rs`, `foods.rs`.
-- **Needs:** nothing.
-- **Done when:** tests merge a food a household has as a staple, with a weight unit and a tick, and find all three on
-  the food merged into; the same after `match-foods --reset`.
-
 ### T44 · Reading recipes: the parser's misreadings
 
 From the code review, each reproduced against `mise-core` outside the repo. Each fix comes with a property test (the
@@ -71,23 +59,6 @@ From the code review's operations findings.
 - **Done when:** tests show a SIGTERM ends the server with its in-flight request answered; a second link import waits
   its turn; setup without the code is refused (and the browser journeys pass it); the `docker image` CI job runs the
   stack with the app's non-superuser role and the pool settings.
-
-### T46 · Sign-in hardening
-
-From the code review's medium findings in authentication.
-
-- Sessions: renew the cookie (and the session's expiry) as it is used, with an absolute lifetime after which signing in
-  is needed again.
-- An admin's read-write API token can reset that admin's own password; keep password changes to sessions.
-- The login throttle can be raced with parallel requests: count the attempt before checking the password.
-- Hash passwords on a blocking thread everywhere (`/auth/setup` and the admin user routes do it on the runtime).
-- Refetch the provider's signing keys when a token names a key id mise doesn't have, so key rotation doesn't break
-  sign-in until a restart.
-- **Touches:** `crates/mise-api/src/auth/`.
-- **Needs:** nothing in flight in `crates/mise-api/src/auth/`.
-- **Done when:** a test for each: a session used on day 29 still works on day 31, and none works past the absolute
-  lifetime; a token's password change is refused; parallel bad logins lock the account at five; a provider that rotates
-  its key mid-test still signs people in.
 
 ### T47 · Imports and pruning that fail cleanly
 

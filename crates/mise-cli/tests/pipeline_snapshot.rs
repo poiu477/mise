@@ -94,6 +94,7 @@ async fn demo_bundle_through_every_stage_matches_the_snapshots() {
             oidc: None,
             public_base_url: None,
             session_days: 30,
+            session_max_days: 90,
         })),
     };
     let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM dishes ORDER BY slug")
