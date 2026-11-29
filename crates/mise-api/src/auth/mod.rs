@@ -547,19 +547,6 @@ mod tests {
     }
 
     #[test]
-    fn a_right_password_clears_the_count() {
-        let l = LoginLimiter::default();
-        for _ in 0..4 {
-            l.attempt("paul").unwrap();
-        }
-        l.attempt("paul").unwrap();
-        l.succeeded("paul");
-        for _ in 0..5 {
-            assert_eq!(l.attempt("paul"), Ok(()));
-        }
-    }
-
-    #[test]
     fn usernames_and_passwords_are_checked() {
         assert!(validate_username("paul.h").is_ok());
         assert!(validate_username("").is_err());

@@ -72,23 +72,6 @@ From the code review's operations findings.
   its turn; setup without the code is refused (and the browser journeys pass it); the `docker image` CI job runs the
   stack with the app's non-superuser role and the pool settings.
 
-### T46 · Sign-in hardening
-
-From the code review's medium findings in authentication.
-
-- Sessions: renew the cookie (and the session's expiry) as it is used, with an absolute lifetime after which signing in
-  is needed again.
-- An admin's read-write API token can reset that admin's own password; keep password changes to sessions.
-- The login throttle can be raced with parallel requests: count the attempt before checking the password.
-- Hash passwords on a blocking thread everywhere (`/auth/setup` and the admin user routes do it on the runtime).
-- Refetch the provider's signing keys when a token names a key id mise doesn't have, so key rotation doesn't break
-  sign-in until a restart.
-- **Touches:** `crates/mise-api/src/auth/`.
-- **Needs:** nothing in flight in `crates/mise-api/src/auth/`.
-- **Done when:** a test for each: a session used on day 29 still works on day 31, and none works past the absolute
-  lifetime; a token's password change is refused; parallel bad logins lock the account at five; a provider that rotates
-  its key mid-test still signs people in.
-
 ### T47 · Imports and pruning that fail cleanly
 
 From the code review's data-integrity findings.

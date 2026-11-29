@@ -9,6 +9,13 @@ where the first visitor creates the admin account and the first household; after
 A household shares plans, favourites, lists and its own recipes, which no other household sees; every account
 belongs to one. Admins can move people between households and add new ones.
 
+## Sessions
+
+Signing in in a browser starts a session, kept in an HttpOnly cookie. It lasts `SESSION_DAYS` (default 30) from its
+last use, so a browser used every few weeks stays signed in, and ends `SESSION_MAX_DAYS` (default 90) after signing
+in however often it is used. Signing out, changing the password, or an admin turning the account off or setting its
+password ends sessions early.
+
 ## Passwords
 
 Passwords are stored as argon2id hashes. After five wrong attempts an account is locked for 30 seconds, doubling
@@ -54,7 +61,7 @@ whose `/.well-known/openid-configuration` the provider serves (in Authentik: the
 ## API tokens
 
 **Account → API tokens** makes a token for scripts and integrations, sent as `Authorization: Bearer mise_…`.
-Read tokens can only read. Tokens are shown once and stored as hashes; a token cannot create other tokens.
+Read tokens can only read. Tokens are shown once and stored as hashes; a token cannot create other tokens or set a password.
 
 ## Kitchen devices
 
