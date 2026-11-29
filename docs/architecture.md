@@ -276,13 +276,20 @@ drops it. `kitchen.ts` splits a step round its times and finds the ingredients i
 dish's address opens on, for the dish page and its card alike, and `recipe.ts` words a version's time, difficulty and
 allergens for both.
 
-Offline: `public/sw.js` keeps the app's files and recipe data (network first, cache as fallback; photos cache first)
-and never caches account data. It reads the API's old and new addresses alike, so a page still running the app from
-before the move to `/api/v1` keeps working through it. The shopping list keeps its own copy in `offline.ts`: each
-week's list as last seen, plus ticks and hand-added items made without a connection, sent in order once the server
-answers. Everything kept on the device is per account and cleared on sign-out: the list's copy, and the recipes and
-photos the service worker kept, which it serves without asking the server and so also forgets when another household
-signs in on the same browser. Service workers need HTTPS on a phone (or localhost).
+A page that throws while drawing shows `pages/ErrorPage.tsx` (the router's `errorElement`, inside the layout), and a
+change that gets no answer reads as an error saying what didn't happen (`unreachable` in `api/client.ts`).
+
+Offline: `public/sw.js` keeps the app's files and recipe data and never caches account data. Pages and recipes go
+network first, falling back to the cache when the request fails or stalls for 3 seconds (half a second while the
+network is stalling); the app's hashed files and photos go cache first. Each build registers the worker as
+`/sw.js?build=…`, named from the files the page loaded (`build.ts`), so a new build installs a new worker with a
+shell cache of its own and drops the last; recipes and photos are kept in caches of their own, capped at their newest
+500 and 300 answers. It reads the API's old and new addresses alike, so a page still running the app from before the
+move to `/api/v1` keeps working through it. The shopping list keeps its own copy in `offline.ts`: each week's list as
+last seen, plus ticks and hand-added items made without a connection, sent in order once the server answers.
+Everything kept on the device is per account and cleared on sign-out: the list's copy, and the recipes and photos the
+service worker kept, which it serves without asking the server and so also forgets when another household signs in on
+the same browser. Service workers need HTTPS on a phone (or localhost).
 
 ## Deployment
 

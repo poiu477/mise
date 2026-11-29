@@ -7,6 +7,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::{
@@ -31,10 +32,12 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
 
 // --- The fake provider ----------------------------------------------------------------------------------------
 
-/// The provider's signing keys, plus an impostor RSA key that claims the real key's id.
+/// The provider's signing keys, plus an impostor RSA key that claims the real key's id, and the RSA key the provider
+/// rotates to.
 struct Keys {
     rsa: rsa::PrivateKey,
     impostor: rsa::PrivateKey,
+    next: rsa::PrivateKey,
     ec: p256::ecdsa::SigningKey,
     ed: ed25519_dalek::SigningKey,
 }
@@ -47,6 +50,7 @@ fn keys() -> &'static Keys {
         Keys {
             rsa: rsa::PrivateKey::new(&mut rng, 2048).unwrap(),
             impostor: rsa::PrivateKey::new(&mut rng, 2048).unwrap(),
+            next: rsa::PrivateKey::new(&mut rng, 2048).unwrap(),
             // Fixed test-only keys: any 32 bytes make a valid P-256 scalar here and an Ed25519 seed.
             ec: p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap(),
             ed: ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]),
@@ -61,6 +65,10 @@ enum Alg {
     EdDsa,
     /// RS256 under the real key's id, signed with a key the provider never published.
     ForgedRs256,
+    /// RS256 with the key the provider rotates to, under its own id.
+    NextRs256,
+    /// RS256 under an id the provider never published, signed with the key it rotates to.
+    UnknownKid,
 }
 
 /// A signed JWT: `header.claims.signature`, each part base64url.
@@ -68,18 +76,20 @@ fn sign(alg: Alg, claims: &Value) -> String {
     let k = keys();
     let (name, kid) = match alg {
         Alg::Rs256 | Alg::ForgedRs256 => ("RS256", "rsa"),
+        Alg::NextRs256 => ("RS256", "rsa-2"),
+        Alg::UnknownKid => ("RS256", "nobody-knows"),
         Alg::Es256 => ("ES256", "ec"),
         Alg::EdDsa => ("EdDSA", "ed"),
     };
     let header = json!({"alg": name, "kid": kid, "typ": "JWT"});
     let input = format!("{}.{}", b64(header.to_string()), b64(claims.to_string()));
     let signature: Vec<u8> = match alg {
-        Alg::Rs256 | Alg::ForgedRs256 => {
+        Alg::Rs256 | Alg::ForgedRs256 | Alg::NextRs256 | Alg::UnknownKid => {
             use rsa::signature::{SignatureEncoding, Signer};
-            let key = if matches!(alg, Alg::Rs256) {
-                &k.rsa
-            } else {
-                &k.impostor
+            let key = match alg {
+                Alg::Rs256 => &k.rsa,
+                Alg::ForgedRs256 => &k.impostor,
+                _ => &k.next,
             };
             rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
                 .sign(input.as_bytes())
@@ -107,15 +117,21 @@ fn unsigned(bytes: &[u8]) -> Vec<u8> {
     bytes[first..].to_vec()
 }
 
-fn jwks() -> Value {
+/// The published keys: the first RSA key, or once `rotated`, the next one in its place.
+fn jwks(rotated: bool) -> Value {
     use rsa::traits::PublicKeyParts;
     let k = keys();
+    let (kid, rsa) = if rotated {
+        ("rsa-2", &k.next)
+    } else {
+        ("rsa", &k.rsa)
+    };
     // Uncompressed SEC1: 0x04, then x and y (32 bytes each for P-256).
     let point = k.ec.verifying_key().to_sec1_point(false);
     let (x, y) = point.as_bytes()[1..].split_at(32);
     json!({"keys": [
-        {"kty": "RSA", "kid": "rsa", "use": "sig", "alg": "RS256",
-         "n": b64(unsigned(&k.rsa.n().to_be_bytes())), "e": b64(unsigned(&k.rsa.e().to_be_bytes()))},
+        {"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
+         "n": b64(unsigned(&rsa.n().to_be_bytes())), "e": b64(unsigned(&rsa.e().to_be_bytes()))},
         {"kty": "EC", "kid": "ec", "use": "sig", "alg": "ES256", "crv": "P-256",
          "x": b64(x), "y": b64(y)},
         {"kty": "OKP", "kid": "ed", "use": "sig", "alg": "EdDSA", "crv": "Ed25519",
@@ -133,6 +149,15 @@ struct Grant {
 struct Provider {
     issuer: String,
     grants: Mutex<HashMap<String, Grant>>,
+    /// The RSA key has been rotated: the next one is published in place of the first.
+    rotated: AtomicBool,
+    /// How many times the keys were fetched.
+    jwks_fetches: AtomicUsize,
+}
+
+async fn published_keys(State(p): State<Arc<Provider>>) -> Json<Value> {
+    p.jwks_fetches.fetch_add(1, Ordering::SeqCst);
+    Json(jwks(p.rotated.load(Ordering::SeqCst)))
 }
 
 async fn discovery(State(p): State<Arc<Provider>>) -> Json<Value> {
@@ -183,10 +208,12 @@ async fn provider() -> Arc<Provider> {
     let p = Arc::new(Provider {
         issuer: format!("http://{}", listener.local_addr().unwrap()),
         grants: Mutex::default(),
+        rotated: AtomicBool::new(false),
+        jwks_fetches: AtomicUsize::new(0),
     });
     let app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
-        .route("/jwks", get(|| async { Json(jwks()) }))
+        .route("/jwks", get(published_keys))
         .route("/token", post(token))
         .with_state(p.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -643,4 +670,27 @@ async fn an_admins_email_never_links_to_a_sign_on() {
         "That email address belongs to an admin account, which single sign-on doesn't take over: sign in with its password.",
     );
     assert_eq!(app.users().await, 1);
+}
+
+#[tokio::test]
+async fn a_provider_that_rotates_its_key_still_signs_people_in() {
+    let app = test_app!(Sso::new());
+    signed_in(&app.sign_in(Alg::Rs256, alice(&[])).await, "/plan");
+    assert_eq!(app.idp.jwks_fetches.load(Ordering::SeqCst), 1);
+
+    // The provider swaps its RSA key for a new one, under a new id: mise fetches the keys again, once.
+    app.idp.rotated.store(true, Ordering::SeqCst);
+    let cookie = signed_in(&app.sign_in(Alg::NextRs256, alice(&[])).await, "/plan");
+    assert_eq!(
+        app.json("GET", "/api/v1/me", &cookie, None).await["username"],
+        "alice"
+    );
+    signed_in(&app.sign_in(Alg::NextRs256, alice(&[])).await, "/plan");
+    assert_eq!(app.idp.jwks_fetches.load(Ordering::SeqCst), 2);
+
+    // A token under the old key, or one the provider never published, is refused; and right after fetching them,
+    // mise doesn't fetch the keys again for an id it doesn't know.
+    refused(&app.sign_in(Alg::Rs256, alice(&[])).await, DIDNT_WORK);
+    refused(&app.sign_in(Alg::UnknownKid, alice(&[])).await, DIDNT_WORK);
+    assert_eq!(app.idp.jwks_fetches.load(Ordering::SeqCst), 2);
 }

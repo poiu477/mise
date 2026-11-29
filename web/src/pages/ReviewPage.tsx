@@ -7,6 +7,7 @@ import {
   type ReviewDecision,
   type ReviewItem,
   type ReviewKind,
+  unreachable,
 } from "../api/client";
 import { answer, queryClient } from "../api/query";
 import { useAccount, useSession } from "../session";
@@ -132,10 +133,7 @@ function Item({ item, queryKey }: { item: ReviewItem; queryKey: unknown[] }) {
         params: { path: { id: item.id } },
         body: decision,
       })
-      .catch(() => ({
-        data: undefined,
-        error: { error: "can't reach the server, so that wasn't saved" },
-      }));
+      .catch(unreachable());
     setBusy(false);
     if (data) queryClient.setQueryData(queryKey, data);
     else setError(errorText(refused));

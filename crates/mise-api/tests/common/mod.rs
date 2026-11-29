@@ -153,6 +153,7 @@ impl TestApp {
             oidc,
             public_base_url: None,
             session_days: 30,
+            session_max_days: 90,
         };
         let media_root = media
             .as_ref()

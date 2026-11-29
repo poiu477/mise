@@ -76,6 +76,21 @@ export function errorText(error: unknown, fallback = "Something went wrong. Try 
   return fallback;
 }
 
+/** What a change answers with when no answer came at all: the same shape as the API's own error, so a page shows it
+ * the same way. */
+export type Unreached = { data: undefined; error: { error: string }; response: undefined };
+
+/** For a change's `.catch`: a request that got no answer (no signal, the server down) reads as an error saying what
+ * didn't happen. `unreachable("it wasn't deleted")` reads "Can't reach the server, so it wasn't deleted." once
+ * through `errorText`. */
+export const unreachable =
+  (what = "that wasn't saved") =>
+  (): Unreached => ({
+    data: undefined,
+    error: { error: `can't reach the server, so ${what}` },
+    response: undefined,
+  });
+
 /** A dish as search lists it: its title, picture and how many versions it has. */
 export type DishSummary = components["schemas"]["DishSummary"];
 /** One page of search results, and how many dishes match in all. */

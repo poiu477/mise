@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT u.id, u.username, u.is_admin, u.household_id, s.last_seen_at\n         FROM sessions s JOIN users u ON u.id = s.user_id\n         WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled",
+  "query": "SELECT u.id, u.username, u.is_admin, u.household_id, s.last_seen_at\n         FROM sessions s JOIN users u ON u.id = s.user_id\n         WHERE s.token_hash = $1 AND s.expires_at > now()\n           AND s.created_at + make_interval(days => $2::int) > now() AND NOT u.disabled",
   "describe": {
     "columns": [
       {
@@ -61,7 +61,8 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Text",
+        "Int4"
       ]
     },
     "nullable": [
@@ -72,5 +73,5 @@
       false
     ]
   },
-  "hash": "64ba4bb9af950260291b7a593217ee449d300ceb766cdbedb5af88247c399944"
+  "hash": "73205c25132cbcb75b59fbf9f7ec9b2d1e090aad1bf3e8bd9a77e94ebc763f2b"
 }

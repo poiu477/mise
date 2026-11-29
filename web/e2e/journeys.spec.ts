@@ -1,8 +1,8 @@
 // The household's journeys through mise in a real browser, on the demo recipes (fixtures/demo-bundle), from an
 // empty install: first-run setup, cooking at any serving count, an old dish address, writing a recipe, making the
 // household's own version of a dish, printing a recipe card, answering the review queue, planning a week, shopping
-// (offline too), importing a recipe from a link and from a file, a kitchen screen, phone layout, accessibility and
-// signing out. They run in order and share one browser session, as a person would.
+// (offline too), a bad connection, importing a recipe from a link and from a file, a kitchen screen, phone layout,
+// accessibility and signing out. They run in order and share one browser session, as a person would.
 //
 // The browser is in New York on a Sunday evening, when the date by UTC is already Monday. The app plans and shops
 // the week by the viewer's own calendar, while the server, asked for no week, answers for its own by UTC. So in
@@ -655,6 +655,141 @@ test("a list left open in one tab keeps saving after another tab signs in", asyn
   await expect(page.getByRole("status")).toHaveCount(0, { timeout: 15_000 });
 });
 
+test("a stalled network answers from the copy kept on the device within a few seconds", async () => {
+  // A dish read with a signal is kept for offline use.
+  await page.goto("/dishes/weeknight-tomato-pasta");
+  await expect(amountOf("Spaghetti")).toHaveText("6 oz");
+  // Then the signal goes weak: recipe requests are sent and never answered, as on a train or in a basement.
+  const stalled: { abort: () => Promise<void> }[] = [];
+  const stall = (r: { abort: () => Promise<void> }) => void stalled.push(r);
+  await context.route("**/api/v1/dishes/**", stall);
+  await context.route("**/api/v1/variants/**", stall);
+  const asked = Date.now();
+  await page.reload();
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Weeknight Tomato Pasta", {
+    timeout: 6_000,
+  });
+  await expect(amountOf("Spaghetti")).toHaveText("6 oz");
+  expect(Date.now() - asked, "the copy shows within a few seconds").toBeLessThan(6_000);
+  expect(
+    stalled.length,
+    "the recipe was asked for, and the network never answered",
+  ).toBeGreaterThan(0);
+  await context.unroute("**/api/v1/dishes/**");
+  await context.unroute("**/api/v1/variants/**");
+  await Promise.all(stalled.map((r) => r.abort().catch(() => {})));
+});
+
+/** How many servings of a dish the server has on this week's plan, the week the browser calls this one. */
+const servingsOnServer = (title: string) => async () => {
+  const week = new Date(clock.getTime() - 7 * DAY).toISOString().slice(0, 10);
+  const plan = await (await page.request.get("/api/v1/plan", { params: { week } })).json();
+  return plan.entries.find((e: { title: string }) => e.title === title)?.servings;
+};
+
+test("quick taps on a planned dish's + and − land on the count tapped to", async () => {
+  await page.goto("/plan");
+  const tacos = page.locator(".plan-list li").filter({ hasText: "Black Bean Tacos" });
+  await expect(tacos.locator("output")).toHaveText("2");
+  // Each change takes a while to answer, so every tap lands before the first answer does.
+  await page.route("**/api/v1/plan/entries/*", async (r) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await r.continue();
+  });
+  const more = page.getByRole("button", { name: "More servings of Black Bean Tacos" });
+  for (let i = 0; i < 3; i++) await more.click();
+  await expect(tacos.locator("output")).toHaveText("5");
+  await expect.poll(servingsOnServer("Black Bean Tacos")).toBe(5);
+  await expect(tacos.locator("output")).toHaveText("5");
+
+  const fewer = page.getByRole("button", { name: "Fewer servings of Black Bean Tacos" });
+  for (let i = 0; i < 3; i++) await fewer.click();
+  await expect(tacos.locator("output")).toHaveText("2");
+  await expect.poll(servingsOnServer("Black Bean Tacos")).toBe(2);
+  await page.unroute("**/api/v1/plan/entries/*");
+  await page.reload();
+  await expect(tacos.locator("output")).toHaveText("2");
+});
+
+test("a change with no signal says what failed, and its button still works", async () => {
+  // On the plan: the count goes back to what the server has, and the buttons still take taps.
+  await page.route("**/api/v1/plan/entries/*", (r) => r.abort());
+  const tacos = page.locator(".plan-list li").filter({ hasText: "Black Bean Tacos" });
+  await page.getByRole("button", { name: "More servings of Black Bean Tacos" }).click();
+  await expect(page.locator(".notice")).toHaveText("Can't reach the server, so that wasn't saved.");
+  await expect(tacos.locator("output")).toHaveText("2");
+  await page.getByRole("button", { name: "Remove Black Bean Tacos" }).click();
+  await expect(page.locator(".notice")).toHaveText("Can't reach the server, so that wasn't saved.");
+  await expect(tacos).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "More servings of Black Bean Tacos" }),
+  ).toBeEnabled();
+  await page.unroute("**/api/v1/plan/entries/*");
+
+  // On a dish: adding it to the plan, and making the household's own version.
+  await page.goto("/dishes/weeknight-tomato-pasta");
+  await page.route("**/api/v1/plan/entries", (r) => r.abort());
+  const add = page.getByRole("button", { name: "Add to plan" });
+  await add.click();
+  await expect(page.getByRole("region", { name: "Add to plan" }).locator(".form-error")).toHaveText(
+    "Can't reach the server, so it wasn't added to the plan.",
+  );
+  await expect(add).toBeEnabled();
+  await page.unroute("**/api/v1/plan/entries");
+  await page.route("**/api/v1/variants/*/fork", (r) => r.abort());
+  const own = page.getByRole("button", { name: "Make my own version" });
+  await own.click();
+  await expect(page.getByText("Can't reach the server, so nothing was copied.")).toBeVisible();
+  await expect(own).toBeEnabled();
+  await page.unroute("**/api/v1/variants/*/fork");
+
+  // On the account page: a new API token, and a new password.
+  await page.goto("/account");
+  await page.route("**/api/v1/me/**", (r) => r.abort());
+  const tokens = page.locator("section").filter({
+    has: page.getByRole("heading", { name: "API tokens" }),
+  });
+  await tokens.getByLabel("Name").fill("Grocy sync");
+  await tokens.getByRole("button", { name: "Create token" }).click();
+  await expect(tokens.locator(".form-error")).toHaveText(
+    "Can't reach the server, so no token was made.",
+  );
+  await expect(tokens.getByRole("button", { name: "Create token" })).toBeEnabled();
+  const password = page.locator("section").filter({
+    has: page.getByRole("heading", { name: "Change password" }),
+  });
+  await password.getByLabel("Current password").fill("a long enough password");
+  await password.getByLabel("New password").fill("another long password");
+  await password.getByLabel("Again").fill("another long password");
+  await password.getByRole("button", { name: "Save" }).click();
+  await expect(password.locator(".form-error")).toHaveText(
+    "Can't reach the server, so the password wasn't changed.",
+  );
+
+  // The errors read in the dark as well as in the light.
+  for (const colorScheme of ["dark", "light"] as const) {
+    await page.emulateMedia({ colorScheme });
+    const { violations } = await new AxeBuilder({ page }).withRules(["color-contrast"]).analyze();
+    const unreadable = violations.flatMap((v) => v.nodes.map((n) => n.target.join(" ")));
+    expect(unreadable, `${colorScheme} mode`).toEqual([]);
+  }
+  await page.unroute("**/api/v1/me/**");
+});
+
+test("a page that fails to draw shows the error page, with a way on", async () => {
+  // An answer the app can't read: a dish with none of a dish's parts.
+  await context.route("**/api/v1/dishes/a-broken-answer", (r) =>
+    r.fulfill({ json: { slug: "a-broken-answer" } }),
+  );
+  await page.goto("/dishes/a-broken-answer");
+  await expect(page.getByRole("alert")).toContainText("Something went wrong");
+  await expect(page.getByText("This page couldn't be shown. Reload to try again.")).toBeVisible();
+  // The top bar is still there, and leads on.
+  await page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Plan" }).click();
+  await expect(page.locator(".plan-list")).toBeVisible();
+  await context.unroute("**/api/v1/dishes/a-broken-answer");
+});
+
 test("a kitchen screen steps through the week's first dish and times a step", async ({
   browser,
 }) => {
@@ -764,6 +899,9 @@ test("work queued as one person never lands on whoever signs in after them", asy
   expect(made.ok()).toBe(true);
   await page.goto("/shopping");
   await expect(shoppingItem("Black Beans")).toBeVisible();
+  // Opening the list sends anything still waiting and loads it again; a load answering after the addition below
+  // would rightly send it, as Robin, before Sam signs in.
+  await page.waitForLoadState("networkidle");
 
   // Robin adds something the server can't take just now, so it waits on the device.
   await page.route("**/api/v1/shopping/extras", (r) => r.abort());
@@ -945,11 +1083,15 @@ test("pages have no serious accessibility problems", async () => {
     // Scan the page as it rests: loaded, and not dimmed while a new version or serving count loads.
     await page.waitForLoadState("networkidle");
     await expect(page.locator(".stale")).toHaveCount(0);
-    const { violations } = await new AxeBuilder({ page }).analyze();
-    const serious = violations
-      .filter((v) => v.impact === "serious" || v.impact === "critical")
-      .flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(" ")}: ${n.failureSummary}`));
-    expect(serious, path).toEqual([]);
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      const { violations } = await new AxeBuilder({ page }).analyze();
+      const serious = violations
+        .filter((v) => v.impact === "serious" || v.impact === "critical")
+        .flatMap((v) => v.nodes.map((n) => `${v.id}: ${n.target.join(" ")}: ${n.failureSummary}`));
+      expect(serious, `${path} in ${colorScheme} mode`).toEqual([]);
+    }
+    await page.emulateMedia({ colorScheme: "light" });
   }
 });
 
@@ -980,4 +1122,19 @@ test("signing out leaves nothing of the household on the device", async () => {
   // Nor the recipes and photos kept for offline use: they are the household's, and the next person to sign in
   // here may be of another.
   await expect.poll(keptAnswers).toEqual([]);
+});
+
+test("signing in with no signal says so, and signs in once the signal is back", async () => {
+  await page.route("**/api/v1/auth/login", (r) => r.abort());
+  await page.getByLabel("Username").fill("robin");
+  await page.getByLabel("Password").fill("a long enough password");
+  const signIn = page.getByRole("button", { name: "Sign in" });
+  await signIn.click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "Can't reach the server, so you're not signed in yet.",
+  );
+  await expect(signIn).toBeEnabled();
+  await page.unroute("**/api/v1/auth/login");
+  await signIn.click();
+  await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
 });

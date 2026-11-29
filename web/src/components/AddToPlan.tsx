@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router";
-import { api, errorText } from "../api/client";
+import { api, errorText, unreachable } from "../api/client";
 import { addWeeks, mondayOf } from "../week";
 
 /** Puts the chosen version, at the chosen serving count, on this week's or next week's plan. */
@@ -28,9 +28,9 @@ export function AddToPlan({ variantId, servings }: { variantId: string; servings
     const mine = ++latest.current;
     setDone({ target, state: "saving" });
     setFailure(null);
-    const { error: failed } = await api.POST("/api/v1/plan/entries", {
-      body: { week, variant_id: variantId, servings },
-    });
+    const { error: failed } = await api
+      .POST("/api/v1/plan/entries", { body: { week, variant_id: variantId, servings } })
+      .catch(unreachable("it wasn't added to the plan"));
     if (mine !== latest.current) return;
     if (failed) {
       setDone(null);
