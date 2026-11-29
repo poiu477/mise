@@ -319,6 +319,17 @@ pub async fn apply_in(tx: &mut Transaction<'_, Postgres>, op: &Op) -> Result<Str
                 "UPDATE food_relations SET from_food = $2 WHERE from_food = $1 AND to_food <> $2",
                 "UPDATE food_relations SET to_food = $2 WHERE to_food = $1 AND from_food <> $2",
                 "DELETE FROM food_relations WHERE from_food = $1 OR to_food = $1",
+                // What households chose for `from` moves to `into`; where a household chose for both, its choice
+                // for `into` stands. The rows left on `from` go with it.
+                "INSERT INTO pantry_staples (household_id, food_id) SELECT household_id, $2 FROM pantry_staples WHERE food_id = $1
+                 ON CONFLICT DO NOTHING",
+                "INSERT INTO food_weight_units (household_id, food_id, weight_unit)
+                 SELECT household_id, $2, weight_unit FROM food_weight_units WHERE food_id = $1 ON CONFLICT DO NOTHING",
+                // A list's marks are kept per food, by its id as text (no foreign key, so nothing cascades).
+                "INSERT INTO shopping_marks (household_id, week, item_key, checked, hidden)
+                 SELECT household_id, week, $2::text, checked, hidden FROM shopping_marks WHERE item_key = $1::text
+                 ON CONFLICT DO NOTHING",
+                "DELETE FROM shopping_marks WHERE item_key = $1::text",
             ] {
                 sqlx::query(sql)
                     .bind(from_id)
