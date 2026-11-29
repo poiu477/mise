@@ -26,6 +26,11 @@ const PHOTOS = "mise-photos";
 const LIMITS = { [RECIPES]: 500, [PHOTOS]: 300 };
 /** How long a page or recipe waits for the network before answering from the cache, when there is a copy there. */
 const PATIENCE = 3000;
+/** How long it waits instead once a request has stalled, until the network answers again: a page asks for one
+ * thing after another (a dish, then its version), and each shouldn't wait the whole while. */
+const PATIENCE_STALLED = 500;
+/** Whether the last request to stall hasn't been followed by an answer yet. */
+let stalling = false;
 const API = "/api/v1";
 const OLD_API = "/api";
 /** Recipe data, after the API's address: kept for offline use. Nothing else under the API is. */
@@ -73,17 +78,23 @@ async function kept(name, req, url, api) {
 }
 
 /** Network first: the network's answer when it comes in time, else the copy `fallback` finds. A request that
- * fails, or takes longer than `PATIENCE`, answers from the copy; with no copy, it waits for the network after all.
- * A good answer is handed to `store`, even one that came too late to be used. */
+ * fails, or takes longer than `PATIENCE` (`PATIENCE_STALLED` while the network is stalling), answers from the copy;
+ * with no copy, it waits for the network after all. A good answer is handed to `store`, even one that came too late
+ * to be used. */
 async function networkFirst(event, fallback, store) {
-  const network = fetch(event.request);
+  const network = fetch(event.request).then((res) => {
+    stalling = false;
+    return res;
+  });
   // Asked for now, while the event is live: the worker stays up for a late answer, to keep it for next time.
   event.waitUntil(
     network.then((res) => (res.ok ? store(res.clone()) : undefined)).catch(() => undefined),
   );
-  const stalled = new Promise((resolve) => setTimeout(resolve, PATIENCE, null));
-  const first = await Promise.race([network.catch(() => null), stalled]);
-  if (first) return first;
+  const wait = stalling ? PATIENCE_STALLED : PATIENCE;
+  const timedOut = new Promise((resolve) => setTimeout(resolve, wait, "stalled"));
+  const first = await Promise.race([network.catch(() => null), timedOut]);
+  if (first === "stalled") stalling = true;
+  else if (first) return first;
   return (await fallback()) || network.catch(() => Response.error());
 }
 
