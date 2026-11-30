@@ -91,8 +91,9 @@ impl Template {
     }
 }
 
-const NUM: &str = r"(?:\d+(?:\.\d+)?\s+\d+\s*[⁄/∕]\s*\d+|\d+\s?[½⅓⅔¼¾⅛⅜⅝⅞]|\d+\s*[⁄/∕]\s*\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞])";
-const UNIT: &str = r"(?i:tbsps?|tablespoons?|tsps?|teaspoons?|cups?|fl\.? oz|oz|ounces?|lbs?|pounds?|grams?|g|ml|milliliters?|cloves?|pinch(?:es)?)";
+/// A number as steps write it: "1 1/2", "1-1/2", "2-¾", "1½", "1 / 2", "1.5", "½".
+const NUM: &str = r"(?:\d+-(?:\d+\s*[⁄/∕]\s*\d+|[½⅓⅔¼¾⅛⅜⅝⅞])|\d+(?:\.\d+)?\s+\d+\s*[⁄/∕]\s*\d+|\d+\s?[½⅓⅔¼¾⅛⅜⅝⅞]|\d+\s*[⁄/∕]\s*\d+|\d+(?:\.\d+)?|[½⅓⅔¼¾⅛⅜⅝⅞])";
+const UNIT: &str = r"(?i:tbsps?|tablespoons?|tsps?|teaspoons?|cups?|pints?|quarts?|fl\.? oz|oz|ounces?|lbs?|pounds?|grams?|g|ml|milliliters?|cloves?|sticks?|packets?|pinch(?:es)?)";
 
 static QTY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"({NUM})\s*({UNIT})\b")).unwrap());
@@ -182,7 +183,12 @@ fn quantities(text: &str, offset: usize) -> Vec<Found> {
             }) {
                 return None;
             }
-            let (amount, _) = parse_number(c.get(1).unwrap().as_str().trim())?;
+            // A number read only in part ("4 / 6", not a recipe's fraction) is left as written.
+            let number = c.get(1).unwrap().as_str().trim();
+            let (amount, used) = parse_number(number)?;
+            if used != number.len() {
+                return None;
+            }
             let unit = Unit::parse(c.get(2).unwrap().as_str())?;
             Some(Found {
                 start: offset + m.start(),
@@ -216,18 +222,31 @@ fn noun(after: &str) -> Option<String> {
     .then_some(word)
 }
 
-/// The line an amount measures: the longest line name that the words just after the amount begin with
-/// ("1 TBSP butter" → Butter, "1 TBSP teriyaki sauce" → Teriyaki Sauce).
+/// The line an amount measures: the longest line name that the words just after the amount begin with, as whole
+/// words, in the singular or plural ("1 TBSP butter" → Butter, "1 TBSP teriyaki sauce" → Teriyaki Sauce, "½ cup
+/// pea" → Peas; but "2 TBSP peanut butter" is not Peas).
 fn link(after: &str, lines: Lines) -> Option<String> {
     let words = normalize_name(&after.chars().take(48).collect::<String>());
     let words = words.strip_prefix("of ").unwrap_or(&words);
+    let begins_with = |name: &str| {
+        words
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
     lines
         .iter()
         .filter_map(|(key, name)| {
             let n = normalize_name(name);
-            let singular = n.strip_suffix('s').unwrap_or(&n).to_string();
-            (!n.is_empty() && (words.starts_with(&n) || words.starts_with(&singular)))
-                .then(|| (n.len(), key.clone()))
+            let singular = n.strip_suffix('s').unwrap_or(&n);
+            let named = [
+                n.clone(),
+                singular.to_string(),
+                format!("{n}s"),
+                format!("{n}es"),
+            ]
+            .iter()
+            .any(|form| !form.is_empty() && begins_with(form));
+            (!n.is_empty() && named).then(|| (n.len(), key.clone()))
         })
         .max()
         .map(|(_, k)| k)
@@ -1131,6 +1150,97 @@ used 2 tsp kosher salt) and pepper."
             render(&t, 4.0, &c).text,
             "Stir in stock concentrate and ⅔ cup water."
         );
+    }
+
+    #[test]
+    fn spaced_and_hyphenated_fractions_read_whole() {
+        let t = parse(
+            "Whisk in 1 / 2 cup water (1 cup for 4 servings) and 1-1/2 tsp sugar.",
+            &lines(),
+        );
+        let c = ctx(2.0, &none);
+        assert_eq!(
+            render(&t, 2.0, &c).text,
+            "Whisk in ½ cup water and 1½ tsp sugar."
+        );
+        assert_eq!(
+            render(&t, 4.0, &c).text,
+            "Whisk in 1 cup water and 1½ tsp sugar."
+        );
+        assert_eq!(
+            render(&t, 3.0, &c).text,
+            "Whisk in ¾ cup water and 1½ tsp sugar."
+        );
+    }
+
+    #[test]
+    fn a_spaced_slash_that_is_no_recipe_fraction_stays_as_written() {
+        let t = parse("Divide 4 / 6 cups of the rice between bowls.", &lines());
+        assert_eq!(t.amounts().count(), 0);
+        let c = ctx(2.0, &none);
+        assert_eq!(
+            render(&t, 3.0, &c).text,
+            "Divide 4 / 6 cups of the rice between bowls."
+        );
+    }
+
+    #[test]
+    fn an_amount_links_to_a_line_by_whole_words() {
+        let lines = vec![
+            ("peas".to_string(), "Peas".to_string()),
+            ("pb".to_string(), "Peanut Butter".to_string()),
+            ("rice".to_string(), "Rice".to_string()),
+        ];
+        let linked = |text: &str| {
+            parse(text, &lines).amounts().find_map(|p| match p {
+                Part::Amount { line, .. } => line.clone(),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            linked("Stir in 2 TBSP peanut butter.").as_deref(),
+            Some("pb")
+        );
+        assert_eq!(linked("Add ½ cup peas.").as_deref(), Some("peas"));
+        assert_eq!(linked("Add ½ cup peanuts.").as_deref(), None);
+        assert_eq!(linked("Add 1 cup ricotta.").as_deref(), None);
+    }
+
+    use proptest::prelude::*;
+
+    /// A lowercase word of `len` letters.
+    fn word(len: std::ops::Range<usize>) -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::char::range('a', 'z'), len).prop_map(String::from_iter)
+    }
+
+    proptest! {
+        #[test]
+        fn a_line_links_only_when_its_name_ends_at_a_word(name in word(2..9), more in word(1..7)) {
+            // "peas" + "nut" is not peas; the name with a plural "s" or "es" is.
+            prop_assume!(!matches!(more.as_str(), "s" | "es") && name != "of");
+            let lines = vec![("x".to_string(), name.clone())];
+            let link_of = |text: &str| {
+                parse(text, &lines).amounts().find_map(|p| match p {
+                    Part::Amount { line, .. } => line.clone(),
+                    _ => None,
+                })
+            };
+            prop_assert_eq!(link_of(&format!("Add 1 cup {name}{more}, then stir.")), None);
+            prop_assert_eq!(link_of(&format!("Add 1 cup {name}, then stir.")), Some("x".to_string()));
+            prop_assert_eq!(link_of(&format!("Add 1 cup {name}s, then stir.")), Some("x".to_string()));
+        }
+
+        #[test]
+        fn a_spaced_fraction_in_a_step_is_the_fraction(
+            n in 1u32..=3, d in prop::sample::select(vec![4u32, 8]),
+        ) {
+            let t = parse(&format!("Pour in {n} / {d} cup stock."), &[]);
+            let base = t.amounts().find_map(|p| match p {
+                Part::Amount { base, .. } => Some(base.clone()),
+                _ => None,
+            });
+            prop_assert_eq!(base, Some(Quantity::new(f64::from(n) / f64::from(d), Unit::Cup)));
+        }
     }
 
     #[test]

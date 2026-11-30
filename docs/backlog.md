@@ -17,29 +17,6 @@ status.md if it changed either.
 
 ## Ready
 
-### T44 · Reading recipes: the parser's misreadings
-
-From the code review, each reproduced against `mise-core` outside the repo. Each fix comes with a property test (the
-crate already uses example-based tests; add `proptest` as a dev-dependency) or, where a property doesn't fit, a table
-of cases written for mise.
-
-- Spaced fractions in step text ("1 / 2 cup") read as 1 cup, even at the published yield.
-- Compound number words ("thirty-five minutes") set a 5-minute timer.
-- Linking a step's amount to a line matches prefixes: "peanut butter" links to the peas line.
-- Brand words count as narrowing words: turkey bacon is filed as a kind of bacon.
-- Black pepper is filed as a kind of pepper (the vegetable), ground ginger as a kind of ginger (the root).
-- Plurals: cookies, pies and bay leaves don't fold to their singular, which makes duplicate foods.
-- The protein option labels salmon steak as beef.
-- Hyphenated mixed numbers ("1-1/2") read as 1.
-- Quart, pint, stick and packet aren't units, so they stay in the food's name.
-- Rounding disagrees with docs/scaling-rules.md: pounds round up in quarter-pound steps, and the relative slack lets
-  large amounts round down. Fix whichever is wrong, the code or the doc, with the evidence.
-- **Touches:** `crates/mise-core/src/`, `docs/scaling-rules.md`, `fixtures/demo-bundle/snapshots/` (if a demo reading
-  changes).
-- **Needs:** nothing.
-- **Done when:** each item above has a failing test first, then passes; the pipeline snapshots change only where a
-  reading was wrong, and the diff says which.
-
 ### T45 · Running it: shutdown, limits and the database role
 
 From the code review's operations findings.

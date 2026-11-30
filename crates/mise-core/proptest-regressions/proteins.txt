@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5cac74d282ba6a4c014f2293bec1a52bf0f2a4f060d9f89886a7743ea047cde6 # shrinks to (animal, label) = ("Lamb", "Lamb"), cut = "Steak", before = ""

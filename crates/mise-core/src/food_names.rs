@@ -30,9 +30,19 @@ impl Brands {
         Brands(list)
     }
 
-    /// Whether `word` is one of a brand's words: "frank's" is, through "frank's redhot".
-    fn has_word(&self, word: &str) -> bool {
-        self.0.iter().any(|b| b.split(' ').any(|w| w == word))
+    /// `words` with every whole brand among them taken out: "tillamook country smoker" goes from "tillamook
+    /// country smoker jerky", but "turkey" stays in "turkey bacon" even though a brand has the word.
+    fn without(&self, words: &[&str]) -> Vec<String> {
+        let mut rest = words.join(" ");
+        for brand in &self.0 {
+            while let Some(shorter) = strip_words(&rest, brand) {
+                rest = shorter;
+            }
+        }
+        rest.split(' ')
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -274,6 +284,23 @@ const TRANSFORMING: &[&str] = &[
     "glaze",
 ];
 
+/// Plurals the rules in [`singular`] get wrong: "-ies" words whose singular keeps its "ie", and "-ves" words whose
+/// singular ends in "f".
+const IRREGULAR: &[(&str, &str)] = &[
+    ("cookies", "cookie"),
+    ("pies", "pie"),
+    ("potpies", "potpie"),
+    ("brownies", "brownie"),
+    ("veggies", "veggie"),
+    ("smoothies", "smoothie"),
+    ("hoagies", "hoagie"),
+    ("chilies", "chili"),
+    ("chillies", "chili"),
+    ("leaves", "leaf"),
+    ("loaves", "loaf"),
+    ("halves", "half"),
+];
+
 /// Words whose trailing "s" is not a plural.
 const NOT_PLURAL: &[&str] = &[
     "molasses",
@@ -296,10 +323,22 @@ const NOT_PLURAL: &[&str] = &[
     "harissa",
 ];
 
-/// Whether `word` is in `list`, ignoring a plural "s": "breasts" matches "breast" and the other way about.
+/// Whether `word` is in `list`, singular or plural: "breast" matches "breasts", and "leaf" matches "leaves".
 fn in_list(list: &[&str], word: &str) -> bool {
-    list.contains(&word) || list.contains(&format!("{word}s").as_str())
+    let word = singular(word);
+    list.iter().any(|w| singular(w) == word)
 }
+
+/// Spices named for the plant they come from, by words that elsewhere only narrow: black pepper is peppercorns, not
+/// a kind of the vegetable, and ground ginger is a dried spice, not the fresh root. As (plant, words), compared in
+/// the singular.
+const SPICES_OF: &[(&str, &[&str])] = &[
+    ("pepper", &["black", "white", "ground", "cracked"]),
+    ("ginger", &["ground", "dried"]),
+    ("turmeric", &["ground", "dried"]),
+    ("mustard", &["ground", "dry", "dried"]),
+    ("garlic", &["granulated", "dried"]),
+];
 
 /// Words that only say how a food was cut up or handled before it went in the bag, and the joiners that hold two
 /// foods in one name. Dropping these is what makes "Red Onion, Diced" and "Red Onions" one food.
@@ -371,6 +410,9 @@ pub fn singular_key(name: &str) -> String {
 }
 
 fn singular(w: &str) -> String {
+    if let Some((_, one)) = IRREGULAR.iter().find(|(many, _)| *many == w) {
+        return (*one).to_string();
+    }
     if w.len() <= 3
         || NOT_PLURAL.contains(&w)
         || w.ends_with("ss")
@@ -435,7 +477,7 @@ pub enum Relation {
 }
 
 /// If `base` appears in `specific` as whole words (at the start or the end), classify the extra words.
-/// Names are compared by [`singular_key`], so "Yukon Gold Potatoes" contains "Potato". A brand's words only narrow.
+/// Names are compared by [`singular_key`], so "Yukon Gold Potatoes" contains "Potato". A whole brand only narrows.
 pub fn relate(specific: &str, base: &str, brands: &Brands) -> Option<Relation> {
     let s: Vec<String> = singular_key(specific)
         .split(' ')
@@ -461,12 +503,12 @@ pub fn relate(specific: &str, base: &str, brands: &Brands) -> Option<Relation> {
     } else {
         return None;
     };
-    if extra.iter().any(|w| is_in(TRANSFORMING, w)) {
-        Some(Relation::Related)
-    } else if extra
+    let spice = SPICES_OF
         .iter()
-        .all(|w| is_in(NARROWING, w) || brands.has_word(w))
-    {
+        .any(|(plant, words)| b == [*plant] && extra.iter().any(|w| words.contains(w)));
+    if spice || extra.iter().any(|w| is_in(TRANSFORMING, w)) {
+        Some(Relation::Related)
+    } else if brands.without(&extra).iter().all(|w| is_in(NARROWING, w)) {
         Some(Relation::KindOf)
     } else {
         Some(Relation::Unsure)
@@ -591,6 +633,88 @@ mod tests {
         assert_eq!(
             relate("Tillamook Cheddar", "Cheddar", &none()),
             Some(Relation::Unsure)
+        );
+    }
+
+    #[test]
+    fn plurals_fold_however_they_are_made() {
+        for (plural, singular) in [
+            ("Cookies", "cookie"),
+            ("Pies", "pie"),
+            ("Hand Pies", "hand pie"),
+            ("Brownies", "brownie"),
+            ("Veggies", "veggie"),
+            ("Bay Leaves", "bay leaf"),
+            ("Loaves", "loaf"),
+            ("Halves", "half"),
+            ("Chilies", "chili"),
+            ("Cherries", "cherry"),
+            ("Anchovies", "anchovy"),
+            ("Olives", "olive"),
+            ("Cloves", "clove"),
+            ("Potatoes", "potato"),
+        ] {
+            assert_eq!(singular_key(plural), singular, "{plural}");
+            assert!(same_food(plural, singular), "{plural}");
+        }
+        // A kind of leaf still reads as one through its plural.
+        assert_eq!(
+            relate("Basil Leaves", "Basil", &none()),
+            Some(Relation::KindOf)
+        );
+    }
+
+    #[test]
+    fn only_a_whole_brand_narrows() {
+        let brands = Brands::new(["Turkey Creek Farms"]);
+        assert_eq!(
+            relate("Turkey Creek Farms Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+        // One word of a brand is only a word: turkey bacon is not a kind of bacon.
+        assert_ne!(
+            relate("Turkey Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+        assert_ne!(
+            relate("Creek Bacon", "Bacon", &brands),
+            Some(Relation::KindOf)
+        );
+    }
+
+    #[test]
+    fn a_spice_is_not_a_kind_of_the_plant() {
+        // Peppercorns aren't bell peppers, and dried ground ginger isn't the fresh root.
+        for (spice, plant) in [
+            ("Black Pepper", "Pepper"),
+            ("White Pepper", "Pepper"),
+            ("Ground Black Pepper", "Pepper"),
+            ("Ground Ginger", "Ginger"),
+            ("Ground Turmeric", "Turmeric"),
+            ("Ground Mustard", "Mustard"),
+        ] {
+            assert_eq!(
+                relate(spice, plant, &none()),
+                Some(Relation::Related),
+                "{spice}"
+            );
+        }
+        // Narrowing words still narrow everything else, and the spice itself.
+        assert_eq!(
+            relate("Ground Black Pepper", "Black Pepper", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Fresh Ginger", "Ginger", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Ground Beef", "Beef", &none()),
+            Some(Relation::KindOf)
+        );
+        assert_eq!(
+            relate("Green Bell Pepper", "Bell Pepper", &none()),
+            Some(Relation::KindOf)
         );
     }
 

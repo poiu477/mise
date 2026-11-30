@@ -17,6 +17,10 @@ pub enum Unit {
     Cup,
     /// Fluid ounce, "fl oz": 2 TBSP.
     FlOz,
+    /// US pint: 2 cups.
+    Pint,
+    /// US quart: 4 cups.
+    Quart,
     /// Milliliter, "ml".
     Ml,
     /// Liter, "L".
@@ -38,7 +42,7 @@ pub enum Unit {
 /// What a unit measures. Amounts convert only within one family: cups to tablespoons, ounces to grams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// Spoons, cups, fluid ounces, milliliters and liters.
+    /// Spoons, cups, fluid ounces, pints, quarts, milliliters and liters.
     Volume,
     /// Ounces, pounds, grams and kilograms.
     Weight,
@@ -59,6 +63,8 @@ impl Unit {
             "tbsp" | "tbsps" | "tablespoon" | "tablespoons" | "tbs" => Unit::Tbsp,
             "cup" | "cups" => Unit::Cup,
             "fl oz" | "fluid ounce" | "fluid ounces" => Unit::FlOz,
+            "pt" | "pts" | "pint" | "pints" => Unit::Pint,
+            "qt" | "qts" | "quart" | "quarts" => Unit::Quart,
             "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => Unit::Ml,
             "l" | "liter" | "liters" | "litre" | "litres" => Unit::L,
             "oz" | "ounce" | "ounces" => Unit::Oz,
@@ -70,9 +76,8 @@ impl Unit {
             "clove" | "cloves" | "thumb" | "thumbs" | "slice" | "slices" | "piece" | "pieces"
             | "sprig" | "sprigs" | "can" | "cans" | "jar" | "jars" | "box" | "boxes" | "bunch"
             | "bunches" | "head" | "heads" | "stalk" | "stalks" | "pack" | "packs" | "bun"
-            | "buns" | "tube" | "tubes" | "wedge" | "wedges" => {
-                Unit::Count(singular(w).to_string())
-            }
+            | "buns" | "tube" | "tubes" | "wedge" | "wedges" | "stick" | "sticks" | "packet"
+            | "packets" => Unit::Count(singular(w).to_string()),
             _ => return None,
         })
     }
@@ -80,7 +85,14 @@ impl Unit {
     /// What the unit measures: TBSP is a volume, oz a weight, "clove" a count.
     pub fn family(&self) -> Family {
         match self {
-            Unit::Tsp | Unit::Tbsp | Unit::Cup | Unit::FlOz | Unit::Ml | Unit::L => Family::Volume,
+            Unit::Tsp
+            | Unit::Tbsp
+            | Unit::Cup
+            | Unit::FlOz
+            | Unit::Pint
+            | Unit::Quart
+            | Unit::Ml
+            | Unit::L => Family::Volume,
             Unit::Oz | Unit::Lb | Unit::G | Unit::Kg => Family::Weight,
             Unit::Pinch => Family::Pinch,
             Unit::Count(_) => Family::Count,
@@ -94,6 +106,8 @@ impl Unit {
             Unit::Tbsp => 3.0,
             Unit::Cup => 48.0,
             Unit::FlOz => 6.0,
+            Unit::Pint => 96.0,
+            Unit::Quart => 192.0,
             Unit::Ml => 1.0 / 4.929,
             Unit::L => 1000.0 / 4.929,
             Unit::Oz => 28.3495,
@@ -219,6 +233,9 @@ impl Quantity {
                 }
                 Quantity::new(round_cup(a), Unit::Cup)
             }
+            Unit::Pint | Unit::Quart => {
+                Quantity::new(a * self.unit.size() / 48.0, Unit::Cup).rounded()
+            }
             // Nothing positive rounds to zero: small amounts move to the next smaller unit or keep the smallest
             // measurable step.
             // Below a quarter ounce (a few sprigs of herbs) the amount stays as small as it is.
@@ -250,7 +267,9 @@ impl Quantity {
 
     /// The amount as a cook measures it, never less: spoons and cups as one standard measure where that is at
     /// most 5% over, else the fewest that come closest ("1 tsp + 1 pinch"); weights up to the next half ounce
-    /// (quarter below one), counts up to the next half (quarter below one).
+    /// (quarter below one), pounds included ("1 lb 2 oz"); counts up to the next half (quarter below one). An
+    /// amount a hair over a measure, by up to the 0.6% a source's stored decimals put it over, counts as that
+    /// measure: ⅔ cup stored as 0.67 is ⅔ cup.
     ///
     /// ```
     /// use mise_core::quantity::{Quantity, Unit};
@@ -261,6 +280,7 @@ impl Quantity {
     /// assert_eq!(Quantity::new(1.04, Unit::Tbsp).measured().to_string(), "1 TBSP + ⅛ tsp");
     /// // Weights go up to the next half ounce, counts to the next half.
     /// assert_eq!(Quantity::new(13.2, Unit::Oz).measured().to_string(), "13½ oz");
+    /// assert_eq!(Quantity::new(1.12, Unit::Lb).measured().to_string(), "1 lb 2 oz");
     /// assert_eq!(Quantity::new(1.2, Unit::Count("clove".into())).measured().to_string(), "1½ cloves");
     /// ```
     pub fn measured(&self) -> Measure {
@@ -270,7 +290,9 @@ impl Quantity {
         }
         let up = |step: f64| vec![Quantity::new(ceil_to(a, step), self.unit.clone())];
         Measure(match &self.unit {
-            Unit::Tsp | Unit::Tbsp | Unit::Cup => spoons(self.in_unit(&Unit::Tsp).unwrap_or(a)),
+            Unit::Tsp | Unit::Tbsp | Unit::Cup | Unit::Pint | Unit::Quart => {
+                spoons(self.in_unit(&Unit::Tsp).unwrap_or(a))
+            }
             Unit::Pinch => up(1.0),
             Unit::FlOz => up(0.5),
             Unit::Ml | Unit::G => up(if a >= 20.0 { 5.0 } else { 1.0 }),
@@ -286,8 +308,7 @@ impl Quantity {
                 .measured();
             }
             Unit::L | Unit::Kg => up(0.05),
-            Unit::Lb if a < 0.25 => return Quantity::new(a * 16.0, Unit::Oz).measured(),
-            Unit::Lb => up(0.25),
+            Unit::Lb => return pounds(a),
             Unit::Oz | Unit::Count(_) if a < 0.25 => up(0.01),
             Unit::Oz | Unit::Count(_) if a < 1.0 => up(0.25),
             Unit::Oz | Unit::Count(_) => up(0.5),
@@ -298,7 +319,9 @@ impl Quantity {
 /// A pinch, as sources convert it: a sixteenth of a teaspoon.
 pub const PINCH_TSP: f64 = 1.0 / 16.0;
 
-/// Sources store some measures a hair over (⅔ cup as 0.67), so an amount this close over one counts as it.
+/// Sources store some measures a hair over (⅔ cup as 0.67, half a percent over), so an amount this close over one
+/// counts as it. Relative, because a derived amount carries the stored amount's error times the scale: ⅔ cup stored
+/// as 0.67 and tripled is 2.01 cups, which is 2 cups.
 const SLACK: f64 = 0.006;
 /// How far over one standard measure may go before a smaller one is added to it instead.
 const SIMPLER: f64 = 0.05;
@@ -321,11 +344,36 @@ impl Measure {
 }
 
 impl fmt::Display for Measure {
-    /// "1 tsp + 1 pinch", "¼ cup + 1 TBSP".
+    /// "1 tsp + 1 pinch", "¼ cup + 1 TBSP"; pounds and ounces as one weight, "1 lb 14 oz".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let parts: Vec<String> = self.0.iter().map(Quantity::to_string).collect();
-        f.write_str(&parts.join(" + "))
+        let weight = matches!(
+            self.0.as_slice(),
+            [
+                Quantity { unit: Unit::Lb, .. },
+                Quantity { unit: Unit::Oz, .. }
+            ]
+        );
+        f.write_str(&parts.join(if weight { " " } else { " + " }))
     }
+}
+
+/// Pounds measured up to the next half ounce: a quarter pound reads in pounds ("1¼ lb"), less than a pound in
+/// ounces ("10 oz"), and anything else in pounds and ounces ("1 lb 14 oz"), as the shopping list writes it.
+fn pounds(lb: f64) -> Measure {
+    let oz = Quantity::new(lb * 16.0, Unit::Oz).measured();
+    let oz = oz.0[0].amount;
+    if oz >= 4.0 && is_multiple(oz, 4.0) {
+        return Measure(vec![Quantity::new(oz / 16.0, Unit::Lb)]);
+    }
+    if oz < 16.0 {
+        return Measure(vec![Quantity::new(oz, Unit::Oz)]);
+    }
+    let whole = (oz / 16.0).floor();
+    Measure(vec![
+        Quantity::new(whole, Unit::Lb),
+        Quantity::new(oz - whole * 16.0, Unit::Oz),
+    ])
 }
 
 /// `a` up to the next multiple of `step`, at least one step.
@@ -497,6 +545,8 @@ impl Quantity {
             Unit::Tbsp => "TBSP".to_string(),
             Unit::Cup => if plural { "cups" } else { "cup" }.to_string(),
             Unit::FlOz => "fl oz".to_string(),
+            Unit::Pint => if plural { "pints" } else { "pint" }.to_string(),
+            Unit::Quart => if plural { "quarts" } else { "quart" }.to_string(),
             Unit::Ml => "ml".to_string(),
             Unit::L => "L".to_string(),
             Unit::Oz => "oz".to_string(),
@@ -524,8 +574,10 @@ impl fmt::Display for Quantity {
     }
 }
 
-/// Read a number at the start of `s` as recipes write it: "2", "1.5", "½", "1½", "1 1⁄2", "3/4", "1 ½".
-/// Returns the value and how many bytes it used.
+/// Read a number at the start of `s` as recipes write it: "2", "1.5", "½", "1½", "1 1⁄2", "3/4", "1 ½", "1-1/2".
+/// A slash with spaces round it ("1 / 2") makes a fraction only where it reads as a recipe's: less than one, in
+/// halves, thirds, quarters, eighths or sixteenths; "serves 4 / 6" is 4. Returns the value and how many bytes it
+/// used.
 pub fn parse_number(s: &str) -> Option<(f64, usize)> {
     let glyph = |c: char| {
         GLYPHS
@@ -553,14 +605,24 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
         }
         return Some((s[..j].parse().ok()?, j));
     }
-    // "3/4" or "3⁄4" directly. Text extracted from printed cards sometimes loses the space in a mixed number:
-    // "11⁄2" is 1½ and "31⁄4" is 3¼ (a recipe never writes 5½ as eleven halves).
-    if let Some((den, used)) = fraction_tail(&s[i..]) {
+    // "3/4", "3⁄4" or "3 / 4" directly. Text extracted from printed cards sometimes loses the space in a mixed
+    // number: "11⁄2" is 1½ and "31⁄4" is 3¼ (a recipe never writes 5½ as eleven halves).
+    if let Some((den, used, spaced)) = fraction_tail(&s[i..])
+        && (!spaced || recipe_fraction(value, den))
+    {
         let n = value as u64;
-        if n >= 10 && den <= 16.0 && !n.is_multiple_of(10) && ((n % 10) as f64) < den {
+        if !spaced && n >= 10 && den <= 16.0 && !n.is_multiple_of(10) && ((n % 10) as f64) < den {
             return Some(((n / 10) as f64 + (n % 10) as f64 / den, i + used));
         }
         return Some((value / den, i + used));
+    }
+    // "1-1/2", "2-¾": a hyphen joining a whole number to its fraction. A range never runs down to less than its
+    // start, so this is one and a half, not one to a half.
+    if let Some(after) = s[i..].strip_prefix('-')
+        && let Some((part, used)) = fraction(after)
+        && part < 1.0
+    {
+        return Some((value + part, i + 1 + used));
     }
     // Mixed number: "1½", "1 ½", "1 1⁄2".
     let rest = &s[i..];
@@ -579,9 +641,10 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
                 j += 1;
             }
             if j > 0
-                && let Some((den, used)) = fraction_tail(&trimmed[j..])
+                && let Some((den, used, spaced)) = fraction_tail(&trimmed[j..])
+                && let Ok(num) = trimmed[..j].parse::<f64>()
+                && (!spaced || recipe_fraction(num, den))
             {
-                let num: f64 = trimmed[..j].parse().ok()?;
                 value += num / den;
                 return Some((value, i + skipped + j + used));
             }
@@ -590,20 +653,46 @@ pub fn parse_number(s: &str) -> Option<(f64, usize)> {
     Some((value, i))
 }
 
-/// "/4", "⁄4" (fraction slash) or "∕4" (division slash, in some extracted text) → (4, bytes used).
-fn fraction_tail(s: &str) -> Option<(f64, usize)> {
-    let sep = match s.chars().next()? {
+/// The denominators recipes write: halves, thirds, quarters, eighths, and sixteenths for a pinch.
+const RECIPE_DENOMINATORS: [f64; 5] = [2.0, 3.0, 4.0, 8.0, 16.0];
+
+/// Whether a fraction written with spaces round its slash reads as a recipe's amount: less than one, over a
+/// denominator recipes use. "1 / 2 cup" is half a cup, but "serves 4 / 6" and "3 / 2" are not fractions.
+fn recipe_fraction(num: f64, den: f64) -> bool {
+    num < den && RECIPE_DENOMINATORS.contains(&den)
+}
+
+/// "/4", "⁄4" (fraction slash) or "∕4" (division slash, in some extracted text) → (4, bytes used, whether spaces
+/// stand round the slash, as in " / 4"). A spaced fraction counts only where [`recipe_fraction`] says it is one.
+fn fraction_tail(s: &str) -> Option<(f64, usize, bool)> {
+    let spaced = |t: &str| t.len() - t.trim_start_matches(' ').len();
+    let before = spaced(s);
+    let sep = match s[before..].chars().next()? {
         '/' => 1,
         c @ ('⁄' | '∕') => c.len_utf8(),
         _ => return None,
     };
-    let rest = &s[sep..];
-    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let after = spaced(&s[before + sep..]);
+    let start = before + sep + after;
+    let n = s[start..].bytes().take_while(u8::is_ascii_digit).count();
     if n == 0 {
         return None;
     }
-    let den: f64 = rest[..n].parse().ok()?;
-    (den > 0.0).then_some((den, sep + n))
+    let den: f64 = s[start..start + n].parse().ok()?;
+    (den > 0.0).then_some((den, start + n, before + after > 0))
+}
+
+/// A fraction at the start of `s`: a glyph ("¾") or digits over digits ("1/2", "1 ⁄ 2"), with the bytes it used.
+fn fraction(s: &str) -> Option<(f64, usize)> {
+    if let Some(c) = s.chars().next()
+        && let Some((v, _)) = GLYPHS.iter().find(|(_, g)| g.starts_with(c))
+    {
+        return Some((*v, c.len_utf8()));
+    }
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let num: f64 = s.get(..n).filter(|d| !d.is_empty())?.parse().ok()?;
+    let (den, used, spaced) = fraction_tail(&s[n..])?;
+    (!spaced || recipe_fraction(num, den)).then_some((num / den, n + used))
 }
 
 /// Number words used in step text ("juice from one lemon wedge (two wedges for 4)").
@@ -651,6 +740,29 @@ mod tests {
         );
         assert_eq!(parse_number("1⁄2 tsp").map(|x| x.0), Some(0.5));
         assert_eq!(parse_number("1∕3 cup").map(|x| x.0), Some(1.0 / 3.0));
+    }
+
+    #[test]
+    fn a_spaced_slash_makes_a_fraction_only_where_a_recipe_would() {
+        /// The number read and what is left after it.
+        fn read(s: &str) -> Option<(f64, &str)> {
+            parse_number(s).map(|(v, used)| (v, &s[used..]))
+        }
+        assert_eq!(read("1 / 2 cup"), Some((0.5, " cup")));
+        assert_eq!(read("3 ⁄ 4 tsp"), Some((0.75, " tsp")));
+        assert_eq!(read("1 / 16 tsp"), Some((1.0 / 16.0, " tsp")));
+        assert_eq!(read("1 1 / 2 cups"), Some((1.5, " cups")));
+        assert_eq!(read("2-1 / 4 cups"), Some((2.25, " cups")));
+        // Not a recipe's fraction: the first number stands alone.
+        assert_eq!(read("4 / 6 servings"), Some((4.0, " / 6 servings")));
+        assert_eq!(read("3 / 2 cups"), Some((3.0, " / 2 cups")));
+        assert_eq!(read("1 / 5 cup"), Some((1.0, " / 5 cup")));
+        assert_eq!(read("1 4 / 6 cups"), Some((1.0, " 4 / 6 cups")));
+        // Glued forms are left as they were, over any denominator.
+        assert_eq!(read("3/4 cup"), Some((0.75, " cup")));
+        assert_eq!(read("5⁄6 cup"), Some((5.0 / 6.0, " cup")));
+        assert_eq!(read("11⁄2 tsp"), Some((1.5, " tsp")));
+        assert_eq!(read("3/2 cups"), Some((1.5, " cups")));
     }
 
     #[test]
@@ -724,7 +836,7 @@ mod tests {
         assert_eq!(m(7.3, Unit::Oz), "7½ oz");
         assert_eq!(m(7.0, Unit::Oz), "7 oz");
         assert_eq!(m(0.6, Unit::Oz), "¾ oz");
-        assert_eq!(m(1.1, Unit::Lb), "1¼ lb");
+        assert_eq!(m(1.12, Unit::Lb), "1 lb 2 oz");
         assert_eq!(m(1.2, Unit::Count("clove".into())), "1½ cloves");
         assert_eq!(m(0.3, Unit::Count("lime".into())), "½ lime");
         assert_eq!(m(2.2, Unit::Pinch), "3 pinches");
@@ -764,5 +876,124 @@ mod tests {
         assert!(q(3.0, Unit::Tsp).same_as(&q(1.0, Unit::Tbsp)));
         assert!(q(0.25, Unit::Cup).same_as(&q(4.0, Unit::Tbsp)));
         assert!(!q(1.0, Unit::Tbsp).same_as(&q(1.0, Unit::Oz)));
+    }
+
+    #[test]
+    fn pounds_measure_up_to_the_next_half_ounce() {
+        let m = |a: f64| q(a, Unit::Lb).measured().to_string();
+        // A quarter pound reads in pounds; anything else is pounds and the ounces over, as the shopping list writes it.
+        assert_eq!(m(1.5), "1½ lb");
+        assert_eq!(m(1.25), "1¼ lb");
+        assert_eq!(m(1.875), "1 lb 14 oz");
+        assert_eq!(m(1.01), "1 lb ½ oz");
+        assert_eq!(m(2.21), "2 lb 3½ oz");
+        // Under a pound, ounces.
+        assert_eq!(m(0.6), "10 oz");
+        assert_eq!(m(0.75), "¾ lb");
+    }
+
+    #[test]
+    fn quarts_and_pints_are_volumes_and_sticks_and_packets_count() {
+        let cups = |word: &str| Unit::parse(word).and_then(|u| q(1.0, u).in_unit(&Unit::Cup));
+        assert_eq!(cups("quart"), Some(4.0));
+        assert_eq!(cups("quarts"), Some(4.0));
+        assert_eq!(cups("qt"), Some(4.0));
+        assert_eq!(cups("pint"), Some(2.0));
+        assert_eq!(cups("pints"), Some(2.0));
+        assert_eq!(cups("pt"), Some(2.0));
+        assert_eq!(Unit::parse("sticks"), Some(Unit::Count("stick".into())));
+        assert_eq!(Unit::parse("packet"), Some(Unit::Count("packet".into())));
+        assert_eq!(Unit::parse("packets"), Some(Unit::Count("packet".into())));
+    }
+
+    use proptest::prelude::*;
+
+    /// A fraction below one as (numerator, denominator). Numerators stay single digits: "11⁄2" is how extracted
+    /// text writes 1½, so two-digit numerators read another way on purpose.
+    fn fraction() -> impl Strategy<Value = (u32, u32)> {
+        (2u32..=16).prop_flat_map(|d| (1..d.min(10), Just(d)))
+    }
+
+    /// A fraction below one over a denominator recipes write, which may have spaces round its slash.
+    fn recipe_fraction() -> impl Strategy<Value = (u32, u32)> {
+        prop::sample::select(vec![2u32, 3, 4, 8, 16]).prop_flat_map(|d| (1..d.min(10), Just(d)))
+    }
+
+    /// The slashes recipes write a fraction with: solidus, fraction slash, division slash.
+    fn slash() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["/", "⁄", "∕"])
+    }
+
+    /// Nothing, or a space.
+    fn gap() -> impl Strategy<Value = &'static str> {
+        prop::sample::select(vec!["", " "])
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    proptest! {
+        #[test]
+        fn a_glued_fraction_reads_over_any_denominator((n, d) in fraction(), slash in slash()) {
+            let text = format!("{n}{slash}{d} cup");
+            let (value, used) = parse_number(&text).unwrap();
+            prop_assert!(close(value, f64::from(n) / f64::from(d)), "{text:?} read as {value}");
+            prop_assert_eq!(&text[used..], " cup");
+        }
+
+        #[test]
+        fn a_spaced_slash_is_a_fraction_only_as_a_recipe_writes_one(
+            n in 1u32..=24, d in 1u32..=24, slash in slash(),
+        ) {
+            let text = format!("{n} {slash} {d} people");
+            let (value, _) = parse_number(&text).unwrap();
+            let fraction = n < d && [2, 3, 4, 8, 16].contains(&d);
+            let want = if fraction { f64::from(n) / f64::from(d) } else { f64::from(n) };
+            prop_assert!(close(value, want), "{text:?} read as {value}, not {want}");
+        }
+
+        #[test]
+        fn a_fraction_reads_the_same_with_spaces_around_its_slash(
+            (n, d) in recipe_fraction(), slash in slash(), before in gap(), after in gap(),
+        ) {
+            let text = format!("{n}{before}{slash}{after}{d} cup");
+            let (value, used) = parse_number(&text).unwrap();
+            prop_assert!(close(value, f64::from(n) / f64::from(d)), "{text:?} read as {value}");
+            prop_assert_eq!(&text[used..], " cup");
+        }
+
+        #[test]
+        fn a_mixed_number_reads_whole_however_it_is_joined(
+            whole in 1u32..=20, (n, d) in recipe_fraction(), slash in slash(),
+            join in prop::sample::select(vec![" ", "-"]), before in gap(), after in gap(),
+        ) {
+            // "1 1/2", "1-1/2", "1 1 / 2", "1-1 ⁄ 2".
+            let text = format!("{whole}{join}{n}{before}{slash}{after}{d} cups");
+            let (value, used) = parse_number(&text).unwrap();
+            let want = f64::from(whole) + f64::from(n) / f64::from(d);
+            prop_assert!(close(value, want), "{text:?} read as {value}, not {want}");
+            prop_assert_eq!(&text[used..], " cups");
+        }
+
+        #[test]
+        fn pounds_measure_up_by_less_than_half_an_ounce(hundredths in 25u32..=5000) {
+            let lb = f64::from(hundredths) / 100.0;
+            let measured = q(lb, Unit::Lb).measured().in_unit(&Unit::Oz).unwrap();
+            let oz = lb * 16.0;
+            prop_assert!(measured >= oz * (1.0 - SLACK), "{lb} lb measured as {measured} oz");
+            prop_assert!(measured < oz + 0.5, "{lb} lb measured as {measured} oz");
+        }
+
+        #[test]
+        fn a_measure_is_never_under_by_more_than_a_sources_stored_decimals(
+            thousandths in 1u32..=2_000_000,
+            unit in prop::sample::select(vec![Unit::Tsp, Unit::Tbsp, Unit::Cup, Unit::Oz, Unit::Lb, Unit::G, Unit::Ml]),
+        ) {
+            // ⅔ cup stored as 0.67 is ⅔ cup; the tolerance that allows is relative, so it holds at any size.
+            let a = f64::from(thousandths) / 1000.0;
+            let total = q(a, unit.clone()).measured().in_unit(&unit).unwrap();
+            prop_assert!(total >= a * (1.0 - SLACK) - 1e-9, "{a} {unit:?} measured as {total}");
+        }
     }
 }

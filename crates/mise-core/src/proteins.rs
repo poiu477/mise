@@ -26,8 +26,7 @@ const NOT_A_PROTEIN: &[&str] = &[
     "ramen",
 ];
 
-/// Checked in order: the first match wins, so "pork tenderloin" is Pork before "tenderloin" can mean Beef, and
-/// "chicken sausage" is Chicken.
+/// The animal or food a name says, checked in order: the first match wins, so "chicken sausage" is Chicken.
 const PROTEINS: &[(&[&str], &str)] = &[
     (
         &[
@@ -54,17 +53,7 @@ const PROTEINS: &[(&[&str], &str)] = &[
         "Pork",
     ),
     (
-        &[
-            "beef",
-            "steak",
-            "sirloin",
-            "ribeye",
-            "rib eye",
-            "bavette",
-            "tenderloin",
-            "brisket",
-            "meatball",
-        ],
+        &["beef", "sirloin", "ribeye", "rib eye", "bavette", "brisket"],
         "Beef",
     ),
     (&["lamb"], "Lamb"),
@@ -85,10 +74,17 @@ const PROTEINS: &[(&[&str], &str)] = &[
             "fish",
             "pollock",
             "swordfish",
+            "tuna",
         ],
         "Fish",
     ),
     (&["tofu"], "Tofu"),
+];
+
+/// Cuts and forms that say which animal only when the name names none: "steak" alone is beef, but a salmon steak is
+/// salmon and a pork tenderloin is pork.
+const CUTS: &[(&[&str], &str)] = &[
+    (&["steak", "tenderloin", "meatball"], "Beef"),
     (&["sausage"], "Pork"),
 ];
 
@@ -110,12 +106,15 @@ pub fn protein_of(food_name: &str) -> Option<&'static str> {
     {
         return None;
     }
-    PROTEINS.iter().find_map(|(words, label)| {
-        words
-            .iter()
-            .any(|w| name.contains(&format!(" {w} ")) || name.contains(&format!(" {w}s ")))
-            .then_some(*label)
-    })
+    let named = |list: &[(&[&str], &'static str)]| {
+        list.iter().find_map(|(words, label)| {
+            words
+                .iter()
+                .any(|w| name.contains(&format!(" {w} ")) || name.contains(&format!(" {w}s ")))
+                .then_some(*label)
+        })
+    };
+    named(PROTEINS).or_else(|| named(CUTS))
 }
 
 /// An amount converted to ounces, when the unit allows it.
@@ -153,6 +152,46 @@ mod tests {
         assert_eq!(protein_of("Pork Ramen Stock Concentrate"), None);
         assert_eq!(protein_of("Zucchini"), None);
         assert_eq!(protein_of("Hamburger Buns"), None);
+    }
+
+    #[test]
+    fn a_cut_names_the_animal_only_when_nothing_else_does() {
+        assert_eq!(protein_of("Salmon Steaks"), Some("Salmon"));
+        assert_eq!(protein_of("Tuna Steak"), Some("Fish"));
+        assert_eq!(protein_of("Lamb Meatballs"), Some("Lamb"));
+        assert_eq!(protein_of("Tofu Steaks"), Some("Tofu"));
+        assert_eq!(protein_of("Flank Steak"), Some("Beef"));
+        assert_eq!(protein_of("Meatballs"), Some("Beef"));
+        assert_eq!(protein_of("Sausage Links"), Some("Pork"));
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn the_animal_wins_over_the_cut(
+            (animal, label) in prop::sample::select(vec![
+                ("Chicken", "Chicken"),
+                ("Turkey", "Turkey"),
+                ("Pork", "Pork"),
+                ("Beef", "Beef"),
+                ("Lamb", "Lamb"),
+                ("Duck", "Duck"),
+                ("Salmon", "Salmon"),
+                ("Cod", "Fish"),
+                ("Trout", "Fish"),
+                ("Swordfish", "Fish"),
+                ("Tuna", "Fish"),
+                ("Tofu", "Tofu"),
+            ]),
+            cut in prop::sample::select(vec![
+                "Steak", "Steaks", "Tenderloin", "Meatballs", "Sausage", "Sausages", "Fillets",
+            ]),
+            before in prop::sample::select(vec!["", "Boneless ", "Wild ", "Italian "]),
+        ) {
+            let name = format!("{before}{animal} {cut}");
+            prop_assert_eq!(protein_of(&name), Some(label), "{}", name);
+        }
     }
 
     #[test]
